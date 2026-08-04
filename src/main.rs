@@ -9,8 +9,8 @@ use std::process::{Command, Stdio};
 
 const DEFAULT_CONTEXT: u32 = 4;
 const MAX_FILES: usize = 500;
-const UNPREFIXED_KEYS: &str = "w,x,s,g,o,q,/";
-const IGNORE_KEYS: &str = "a,b,c,d,e,f,h,i,j,k,l,m,n,p,r,t,u,v,y,z,\
+const UNPREFIXED_KEYS: &str = "w,x,s,g,o,v,q,/";
+const IGNORE_KEYS: &str = "a,b,c,d,e,f,h,i,j,k,l,m,n,p,r,t,u,y,z,\
 A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,\
 0,1,2,3,4,5,6,7,8,9,space";
 const VIEW_GHOST: &str = "/ to filter";
@@ -22,7 +22,7 @@ fn all_typing_keys() -> String {
 
 const SUBCOMMANDS: &[&str] = &[
     "list", "toggle", "resize", "send", "enter-action", "escape-action",
-    "context", "open", "toggle-ws", "toggle-exclude", "toggle-sbs",
+    "context", "open", "view", "toggle-ws", "toggle-exclude", "toggle-sbs",
     "toggle-target", "enter-filter", "preview", "header",
 ];
 
@@ -854,27 +854,34 @@ fn cmd_context(args: &[String]) -> i32 {
     0
 }
 
-/// The configured editor command template, or a sensible default. Read from
-/// `${XDG_CONFIG_HOME:-~/.config}/diffview/config` — a `key = value` file (`#`
-/// comments allowed) — under the `editor` key. With no config, falls back to
-/// `${VISUAL:-${EDITOR:-vi}} +$line $file` (the `+N` convention most editors share).
-fn editor_template() -> String {
+/// Look up `key` in `${XDG_CONFIG_HOME:-~/.config}/diffview/config` — a
+/// `key = value` file, `#` comments allowed.
+fn config_value(key: &str) -> Option<String> {
     let base = env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("{}/.config", env_var("HOME", "")));
-    if let Ok(content) = fs::read_to_string(format!("{}/diffview/config", base)) {
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some((key, val)) = line.split_once('=') {
-                if key.trim() == "editor" && !val.trim().is_empty() {
-                    return val.trim().to_string();
-                }
+    let content = fs::read_to_string(format!("{}/diffview/config", base)).ok()?;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, val)) = line.split_once('=') {
+            if k.trim() == key && !val.trim().is_empty() {
+                return Some(val.trim().to_string());
             }
         }
+    }
+    None
+}
+
+/// The configured editor command template, or a sensible default: the `editor`
+/// config key, else `${VISUAL:-${EDITOR:-vi}} +$line $file` (the `+N` convention
+/// most editors share).
+fn editor_template() -> String {
+    if let Some(t) = config_value("editor") {
+        return t;
     }
     let ed = env::var("VISUAL")
         .ok()
@@ -936,6 +943,137 @@ fn cmd_open(args: &[String]) -> ! {
             127
         });
     std::process::exit(rc);
+}
+
+fn on_path(cmd: &str) -> bool {
+    env::var_os("PATH").is_some_and(|p| env::split_paths(&p).any(|d| d.join(cmd).is_file()))
+}
+
+/// `wslview` (wslu) exists only under WSL, where `xdg-open` has no desktop to reach.
+fn default_opener(has_wslview: bool) -> &'static str {
+    if has_wslview {
+        "wslview $file"
+    } else {
+        "xdg-open $file"
+    }
+}
+
+/// The command that hands a file to the desktop's default application: the
+/// `opener` config key, else the platform's own.
+fn opener_template() -> String {
+    if let Some(t) = config_value("opener") {
+        return t;
+    }
+    if cfg!(target_os = "macos") {
+        return "open $file".to_string();
+    }
+    default_opener(on_path("wslview")).to_string()
+}
+
+/// The revisions a diff target shows a file at, as `(new_side, old_side)`. `None`
+/// for the new side means the working tree — a plain ref target diffs that ref
+/// against the checkout, only a `base..tip` range is committed on both sides.
+fn view_revs(target: &str) -> (Option<String>, String) {
+    match target.split_once("..") {
+        Some((base, tip)) => (Some(tip.to_string()), base.to_string()),
+        None => (None, target.to_string()),
+    }
+}
+
+/// Materialize `<rev>:<file>` under the temp dir, named after the blob's object id
+/// so repeat views reuse one path. `--filters` runs the checkout's smudge filter,
+/// which is what turns a Git LFS pointer back into the real bytes.
+fn extract_blob(rev: &str, file: &str) -> Option<PathBuf> {
+    let spec = format!("{}:{}", rev, file);
+    let oid = git(&["rev-parse", &spec]).trim().to_string();
+    if oid.len() < 12 {
+        return None;
+    }
+    let name = Path::new(file).file_name()?.to_string_lossy().into_owned();
+    let dir = env::temp_dir().join("diffview").join("blobs");
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{}-{}", &oid[..12], name));
+    if path.is_file() {
+        return Some(path);
+    }
+    let out = Command::new("git")
+        .args(["cat-file", "--filters", &spec])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    fs::write(&path, &out.stdout).ok()?;
+    Some(path)
+}
+
+/// Where the bytes the diff shows for `file` live. Falls back to the old side when
+/// the new one has no such file — a deletion is still worth looking at.
+fn resolve_view_path(target: &str, file: &str) -> Option<PathBuf> {
+    let (new_rev, old_rev) = view_revs(target);
+    match new_rev {
+        None => {
+            let p = Path::new(file);
+            if p.is_file() {
+                return Some(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+            }
+            extract_blob(&old_rev, file)
+        }
+        Some(rev) => extract_blob(&rev, file).or_else(|| extract_blob(&old_rev, file)),
+    }
+}
+
+/// Hand the file under the cursor to the desktop's default application — the way
+/// to actually see an image or PDF that no textual diff can render.
+fn cmd_view(args: &[String]) -> i32 {
+    if read_file(&env_var("DIFFVIEW_MODE_FILE", ""), "") == "target" {
+        return 0;
+    }
+    let file = args.first().cloned().unwrap_or_default();
+    if file.is_empty() {
+        return 0;
+    }
+    let toplevel = env_var("DIFFVIEW_TOPLEVEL", "");
+    if env::set_current_dir(&toplevel).is_err() {
+        eprintln!("diffview: cannot enter {}", toplevel);
+        return 1;
+    }
+    let target = read_file(
+        &env_var("DIFFVIEW_TARGET_FILE", ""),
+        &env_var("DIFFVIEW_TARGET", ""),
+    );
+    let path = match resolve_view_path(&target, &file) {
+        Some(p) => p,
+        None => {
+            eprintln!("diffview: nothing to view for {}", file);
+            return 1;
+        }
+    };
+    let argv = build_open_argv(&opener_template(), &path.to_string_lossy(), "1");
+    if argv.is_empty() {
+        eprintln!("diffview: empty opener command (see ~/.config/diffview/config)");
+        return 127;
+    }
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group: quitting fzf must not take the viewer down with it.
+        cmd.process_group(0);
+    }
+    // Deliberately not waited on — the viewer outlives the picker, and the list
+    // stays usable while it's open.
+    match cmd.spawn() {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("diffview: failed to spawn opener {:?}: {}", argv[0], e);
+            127
+        }
+    }
 }
 
 fn cmd_enter_action(args: &[String]) -> i32 {
@@ -1064,6 +1202,7 @@ fn dispatch(a: &Args) -> Option<i32> {
         "send" => cmd_send(),
         "context" => cmd_context(&a.subcmd_args),
         "open" => cmd_open(&a.subcmd_args), // never returns
+        "view" => cmd_view(&a.subcmd_args),
         "enter-action" => cmd_enter_action(&a.subcmd_args),
         "escape-action" => cmd_escape_action(&a.subcmd_args),
         "preview" => cmd_preview(&a.subcmd_args),
@@ -1176,6 +1315,7 @@ fn run_fzf(a: &Args) -> i32 {
             "o:execute({0} open {{2}})+reload-sync({0} list)+refresh-preview",
             me
         ),
+        format!("v:execute-silent({} view {{2}})", me),
         format!("w:transform({} toggle-ws)", me),
         format!("x:transform({} toggle-exclude)", me),
         format!("g:transform({} toggle-target {{q}})", me),
@@ -1417,6 +1557,26 @@ mod tests {
             build_open_argv("micro $file +$line", "src/a b.rs", "42"),
             vec!["micro", "src/a b.rs", "+42"]
         );
+    }
+
+    #[test]
+    fn view_revs_range_splits_into_tip_and_base() {
+        assert_eq!(
+            view_revs("abc123^..abc123"),
+            (Some("abc123".to_string()), "abc123^".to_string())
+        );
+    }
+
+    #[test]
+    fn view_revs_plain_target_means_working_tree() {
+        assert_eq!(view_revs("HEAD"), (None, "HEAD".to_string()));
+        assert_eq!(view_revs("abc123"), (None, "abc123".to_string()));
+    }
+
+    #[test]
+    fn default_opener_prefers_wslview_under_wsl() {
+        assert_eq!(default_opener(true), "wslview $file");
+        assert_eq!(default_opener(false), "xdg-open $file");
     }
 
     #[test]

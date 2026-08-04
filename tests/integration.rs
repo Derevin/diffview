@@ -252,6 +252,153 @@ fn cmd_open_falls_back_to_env_editor_without_config() {
     assert_eq!(calls[0][1], "foo.py");
 }
 
+// --- cmd_view ---
+
+/// Write a diffview config selecting `template` as the system opener, and stub
+/// `opener_name` so its argv is logged.
+fn config_opener(state: &mut State, stubs: &Stubs, opener_name: &str, template: &str) {
+    let cfg_dir = state.dir.join("diffview");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(cfg_dir.join("config"), format!("# diffview config\nopener = {}\n", template)).unwrap();
+    let xdg = state.dir.to_string_lossy().into_owned();
+    state.setenv("XDG_CONFIG_HOME", &xdg);
+    stubs.record(opener_name, "");
+}
+
+/// The opener is spawned detached, so its argv log lands after diffview exits.
+fn wait_for_calls(stubs: &Stubs, name: &str) -> Vec<Vec<String>> {
+    for _ in 0..300 {
+        let calls = stubs.calls(name);
+        if !calls.is_empty() {
+            return calls;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("{} was never called", name);
+}
+
+fn view_state(state: &mut State, repo: &Repo, target: &str) {
+    state.file("DIFFVIEW_MODE_FILE", "files");
+    state.file("DIFFVIEW_TARGET_FILE", target);
+    state.file("DIFFVIEW_WS_FILE", "");
+    state.setenv("DIFFVIEW_TOPLEVEL", repo.path.to_string_lossy().as_ref());
+}
+
+#[test]
+fn cmd_view_opens_the_checkout_for_a_plain_target() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    repo.write("img.png", "committed\n");
+    repo.commit_all("add img");
+    repo.write("img.png", "worktree\n");
+    view_state(&mut state, &repo, "HEAD");
+    config_opener(&mut state, &stubs, "myopen", "myopen $file");
+
+    let r = run(&repo, &state, &stubs, &["view", "img.png"]);
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    let calls = wait_for_calls(&stubs, "myopen");
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0][0].ends_with("img.png"), "got {}", calls[0][0]);
+    assert_eq!(fs::read_to_string(&calls[0][0]).unwrap(), "worktree\n");
+}
+
+#[test]
+fn cmd_view_extracts_the_range_tip_not_the_checkout() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    repo.write("img.png", "v1\n");
+    let a = repo.commit_all("v1");
+    repo.write("img.png", "v2\n");
+    let b = repo.commit_all("v2");
+    repo.write("img.png", "worktree\n");
+    view_state(&mut state, &repo, &format!("{}..{}", a, b));
+    config_opener(&mut state, &stubs, "myopen", "myopen $file");
+
+    let r = run(&repo, &state, &stubs, &["view", "img.png"]);
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    let calls = wait_for_calls(&stubs, "myopen");
+    assert_eq!(fs::read_to_string(&calls[0][0]).unwrap(), "v2\n");
+}
+
+#[test]
+fn cmd_view_smudges_an_extracted_blob() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    // Stand-in for Git LFS: a checkout filter that rewrites the stored pointer.
+    repo.git(&["config", "filter.fake.clean", "cat"]);
+    repo.git(&["config", "filter.fake.smudge", "sed s/POINTER/REALBYTES/"]);
+    repo.write(".gitattributes", "*.png filter=fake -text\n");
+    repo.write("img.png", "POINTER-1\n");
+    let a = repo.commit_all("v1");
+    repo.write("img.png", "POINTER-2\n");
+    let b = repo.commit_all("v2");
+    view_state(&mut state, &repo, &format!("{}..{}", a, b));
+    config_opener(&mut state, &stubs, "myopen", "myopen $file");
+
+    let r = run(&repo, &state, &stubs, &["view", "img.png"]);
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    let calls = wait_for_calls(&stubs, "myopen");
+    assert_eq!(fs::read_to_string(&calls[0][0]).unwrap(), "REALBYTES-2\n");
+}
+
+#[test]
+fn cmd_view_falls_back_to_the_old_side_when_the_file_is_gone() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    repo.write("img.png", "committed\n");
+    repo.commit_all("add img");
+    fs::remove_file(repo.path.join("img.png")).unwrap();
+    view_state(&mut state, &repo, "HEAD");
+    config_opener(&mut state, &stubs, "myopen", "myopen $file");
+
+    let r = run(&repo, &state, &stubs, &["view", "img.png"]);
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    let calls = wait_for_calls(&stubs, "myopen");
+    assert_eq!(fs::read_to_string(&calls[0][0]).unwrap(), "committed\n");
+}
+
+#[test]
+fn cmd_view_reuses_one_temp_path_per_blob() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    repo.write("img.png", "v1\n");
+    let a = repo.commit_all("v1");
+    repo.write("img.png", "v2\n");
+    let b = repo.commit_all("v2");
+    view_state(&mut state, &repo, &format!("{}..{}", a, b));
+    config_opener(&mut state, &stubs, "myopen", "myopen $file");
+
+    run(&repo, &state, &stubs, &["view", "img.png"]);
+    wait_for_calls(&stubs, "myopen");
+    run(&repo, &state, &stubs, &["view", "img.png"]);
+    for _ in 0..300 {
+        if stubs.calls("myopen").len() >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let calls = stubs.calls("myopen");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0][0], calls[1][0]);
+}
+
+#[test]
+fn cmd_view_noop_in_target_mode() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    state.file("DIFFVIEW_MODE_FILE", "target");
+    config_opener(&mut state, &stubs, "myopen", "myopen $file");
+    let r = run(&repo, &state, &stubs, &["view", "img.png"]);
+    assert_eq!(r.code, 0);
+    assert!(stubs.calls("myopen").is_empty());
+}
+
 // --- cmd_toggle (viewed marking) ---
 
 #[test]

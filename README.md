@@ -60,6 +60,22 @@ editor = code --goto $file:$line
 With no config, the default is `${VISUAL:-${EDITOR:-vi}} +$line $file` — the `+N`
 convention is understood by vi/vim/nvim/nano/emacs/micro.
 
+`v` hands the file to the desktop's default application instead — the way to look
+at an image or a PDF that no textual diff can render. Same file, `opener` key:
+
+```
+opener = xdg-open $file
+```
+
+Only `$file` is substituted, always as an absolute path. Default is `xdg-open`,
+or `wslview` under WSL and `open` on macOS. The viewer is spawned detached, so
+the file list stays usable while it is open.
+
+Which bytes it opens follows the diff: for a `base..tip` commit range, the blob at
+the tip, extracted to a temp file through the repo's checkout filters — so a Git
+LFS pointer arrives as real content. Otherwise the checkout, since that is the
+side a plain target is diffed against. Deleted files open at their old side.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
