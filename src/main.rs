@@ -21,7 +21,7 @@ fn all_typing_keys() -> String {
 }
 
 const SUBCOMMANDS: &[&str] = &[
-    "list", "toggle", "resize", "send", "enter-action", "escape-action",
+    "list", "toggle", "resize", "nav", "send", "enter-action", "escape-action",
     "context", "open", "view", "toggle-ws", "toggle-exclude", "toggle-sbs",
     "toggle-target", "enter-filter", "preview", "header",
 ];
@@ -788,10 +788,28 @@ fn cmd_enter_filter() -> i32 {
     0
 }
 
+// Prompts where the user types into the query line, so arrows belong to its cursor.
+fn is_text_prompt(prompt: &str) -> bool {
+    prompt.starts_with("filter") || prompt.starts_with("send")
+}
+
+fn cmd_nav(args: &[String]) -> i32 {
+    let left = args.first().is_some_and(|d| d == "left");
+    let prompt = args.get(1).map(String::as_str).unwrap_or_default();
+    let action = match (is_text_prompt(prompt), left) {
+        (true, true) => "backward-char",
+        (true, false) => "forward-char",
+        (false, true) => "up",
+        (false, false) => "down",
+    };
+    println!("{}", action);
+    0
+}
+
 fn cmd_resize(args: &[String]) -> i32 {
     let delta_s = args.first().cloned().unwrap_or_else(|| "0".to_string());
     let prompt = args.get(1).cloned().unwrap_or_default();
-    if prompt.starts_with("filter") || prompt.starts_with("send") {
+    if is_text_prompt(&prompt) {
         if delta_s.starts_with('-') {
             println!("forward-word");
         } else {
@@ -1199,6 +1217,7 @@ fn dispatch(a: &Args) -> Option<i32> {
         "toggle-target" => cmd_toggle_target(&a.subcmd_args),
         "enter-filter" => cmd_enter_filter(),
         "resize" => cmd_resize(&a.subcmd_args),
+        "nav" => cmd_nav(&a.subcmd_args),
         "send" => cmd_send(),
         "context" => cmd_context(&a.subcmd_args),
         "open" => cmd_open(&a.subcmd_args), // never returns
@@ -1295,7 +1314,8 @@ fn run_fzf(a: &Args) -> i32 {
     let binds: Vec<String> = vec![
         "ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up".to_string(),
         "page-down:preview-page-down,page-up:preview-page-up".to_string(),
-        "left:up,right:down".to_string(),
+        format!("left:transform({} nav left {{fzf:prompt}})", me),
+        format!("right:transform({} nav right {{fzf:prompt}})", me),
         "up:preview-up,down:preview-down".to_string(),
         "shift-left:backward-char,shift-right:forward-char".to_string(),
         format!("ctrl-right:transform({} resize -3 {{fzf:prompt}})", me),

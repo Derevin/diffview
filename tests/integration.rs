@@ -81,6 +81,31 @@ fn cmd_resize_in_filter_prompt_navigates() {
     assert_eq!(r.stdout.trim(), "backward-word");
 }
 
+// --- cmd_nav ---
+
+fn nav(dir: &str, prompt: &str) -> String {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let state = State::new();
+    run(&repo, &state, &stubs, &["nav", dir, prompt]).stdout.trim().to_string()
+}
+
+#[test]
+fn cmd_nav_in_text_prompts_moves_cursor() {
+    for prompt in ["send> ", "filter> "] {
+        assert_eq!(nav("left", prompt), "backward-char", "{prompt}");
+        assert_eq!(nav("right", prompt), "forward-char", "{prompt}");
+    }
+}
+
+#[test]
+fn cmd_nav_in_list_prompts_moves_selection() {
+    for prompt in ["diffview> ", "target> "] {
+        assert_eq!(nav("left", prompt), "up", "{prompt}");
+        assert_eq!(nav("right", prompt), "down", "{prompt}");
+    }
+}
+
 // --- cmd_send ---
 
 #[test]
