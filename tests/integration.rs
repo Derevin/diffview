@@ -519,6 +519,28 @@ fn cmd_toggle_exclude_flips() {
     assert_eq!(fs::read_to_string(&p).unwrap(), "false");
 }
 
+#[test]
+fn cmd_toggle_exclude_tests_flips_and_updates_header() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    stubs.add("fzf", "exit 0");
+    let mut state = State::new();
+    header_state(&mut state, &repo, "HEAD", "files", "-w", "true", "true");
+    let path = state.file("DIFFVIEW_EXCLUDE_TESTS_FILE", "false");
+
+    for (enabled, header) in [("true", "s w x c · u"), ("false", "s w x · u")] {
+        let r = run(&repo, &state, &stubs, &["toggle-exclude-tests"]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert_eq!(fs::read_to_string(&path).unwrap(), enabled);
+        assert!(r.stdout.starts_with("reload-sync("), "{}", r.stdout);
+        assert!(
+            r.stdout.trim_end().ends_with(&format!(" list)+change-header({header})")),
+            "{}",
+            r.stdout
+        );
+    }
+}
+
 // --- cmd_toggle_target ---
 
 #[test]
@@ -925,6 +947,76 @@ fn generate_list_exclude_drops_generated() {
     let targets: Vec<&str> = rows.iter().map(|(_, t)| t.as_str()).collect();
     assert!(targets.contains(&"src/a.py"));
     assert!(!targets.contains(&"src/generated/b.py"));
+}
+
+#[test]
+fn generate_list_exclude_tests_matches_directory_components() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    let tracked_tests = ["tests/a.rs", "src/foo/__tests__/b.ts"];
+    let untracked_tests = ["public/tests/x.sh", "src/test/c.rs"];
+    let other_paths = [
+        "contest/x",
+        "latest/x",
+        "selftest/y",
+        "src/test_mode.cpp",
+        "foo_test.go",
+        "Tests/z",
+        "tests",
+    ];
+    let generated = "src/generated/out.rs";
+
+    for path in tracked_tests {
+        repo.write(path, "old\n");
+    }
+    repo.commit_all("add tests");
+    fs::remove_dir_all(repo.path.join("tests")).unwrap();
+    repo.write("src/foo/__tests__/b.ts", "new\n");
+    for path in untracked_tests.into_iter().chain(other_paths).chain([generated]) {
+        repo.write(path, "new\n");
+    }
+
+    for exclude_generated in [false, true] {
+        list_env(&mut state, &repo, "HEAD", &exclude_generated.to_string(), "");
+        for exclude_tests in [false, true] {
+            state.file("DIFFVIEW_EXCLUDE_TESTS_FILE", &exclude_tests.to_string());
+            let r = run(&repo, &state, &stubs, &["list"]);
+            assert_eq!(r.code, 0, "{}", r.stderr);
+            let targets: Vec<String> = parse_list_rows(&r.stdout).into_iter().map(|(_, t)| t).collect();
+
+            let mut expected = other_paths.to_vec();
+            if !exclude_tests {
+                expected.extend(tracked_tests);
+                expected.extend(untracked_tests);
+            }
+            if !exclude_generated {
+                expected.push(generated);
+            }
+            expected.sort_unstable();
+            assert_eq!(targets, expected, "generated={exclude_generated}, tests={exclude_tests}");
+        }
+    }
+}
+
+#[test]
+fn launch_exclude_tests_flag_filters_initial_list() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let state = State::new();
+    stubs.add("fzf", "cat");
+    repo.write("tests/a.rs", "test\n");
+    repo.write("src/b.rs", "code\n");
+
+    for (args, expected) in [
+        ([].as_slice(), ["src/b.rs", "tests/a.rs"].as_slice()),
+        (["c"].as_slice(), ["src/b.rs"].as_slice()),
+    ] {
+        let r = run_with(&repo, &state, &stubs, args, &[("TMPDIR", state.dir.to_str().unwrap())]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        let targets: Vec<String> = parse_list_rows(&r.stdout).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(targets, expected, "args: {args:?}");
+    }
 }
 
 #[test]

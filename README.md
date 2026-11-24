@@ -30,6 +30,7 @@ Single-letter mode flags (any order, before any subcommand):
 - `w` — ignore whitespace
 - `s` — side-by-side preview
 - `x` — exclude files in `/generated` folder
+- `c` — exclude files under `test`, `tests` or `__tests__` directories
 - `m` — diff against merge-base of `origin/main` (or `master`)
 - `p` — diff against `@{upstream}`
 - `t` — open the target picker

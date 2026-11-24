@@ -9,8 +9,8 @@ use std::process::{Command, Stdio};
 
 const DEFAULT_CONTEXT: u32 = 4;
 const MAX_FILES: usize = 500;
-const UNPREFIXED_KEYS: &str = "w,x,s,g,o,v,q,/";
-const IGNORE_KEYS: &str = "a,b,c,d,e,f,h,i,j,k,l,m,n,p,r,t,u,y,z,\
+const UNPREFIXED_KEYS: &str = "w,x,c,s,g,o,v,q,/";
+const IGNORE_KEYS: &str = "a,b,d,e,f,h,i,j,k,l,m,n,p,r,t,u,y,z,\
 A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,\
 0,1,2,3,4,5,6,7,8,9,space";
 const VIEW_GHOST: &str = "/ to filter";
@@ -22,8 +22,8 @@ fn all_typing_keys() -> String {
 
 const SUBCOMMANDS: &[&str] = &[
     "list", "toggle", "resize", "nav", "send", "enter-action", "escape-action",
-    "context", "open", "view", "toggle-ws", "toggle-exclude", "toggle-sbs",
-    "toggle-target", "enter-filter", "preview", "header",
+    "context", "open", "view", "toggle-ws", "toggle-exclude", "toggle-exclude-tests",
+    "toggle-sbs", "toggle-target", "enter-filter", "preview", "header",
 ];
 
 // --- subprocess helpers ---
@@ -102,6 +102,7 @@ struct Args {
     upstream: bool,
     commit_back: String,
     exclude: bool,
+    exclude_tests: bool,
     sidebyside: bool,
     target_mode: bool,
     subcmd: String,
@@ -127,6 +128,7 @@ fn parse_args(argv: &[String]) -> Args {
             "m" => a.merge_base = true,
             "p" => a.upstream = true,
             "x" => a.exclude = true,
+            "c" => a.exclude_tests = true,
             "s" => a.sidebyside = true,
             "t" => a.target_mode = true,
             s if SUBCOMMANDS.contains(&s) => a.subcmd = s.to_string(),
@@ -194,6 +196,10 @@ fn init_state(a: &mut Args) {
         env::set_var("DIFFVIEW_UPSTREAM_NAME", &upstream_name);
         env::set_var("DIFFVIEW_WS", &a.ws);
         env::set_var("DIFFVIEW_EXCLUDE", if a.exclude { "true" } else { "false" });
+        env::set_var(
+            "DIFFVIEW_EXCLUDE_TESTS",
+            if a.exclude_tests { "true" } else { "false" },
+        );
         env::set_var("DIFFVIEW_VIEWED", format!("{}/diff-viewed", git_dir.trim()));
         env::set_var("DIFFVIEW_TOPLEVEL", toplevel.trim());
     }
@@ -304,6 +310,9 @@ fn header() -> String {
     }
     if read_file(&env_var("DIFFVIEW_EXCLUDE_FILE", ""), "") == "true" {
         parts.push("x");
+    }
+    if read_file(&env_var("DIFFVIEW_EXCLUDE_TESTS_FILE", ""), "") == "true" {
+        parts.push("c");
     }
     let mut target_part = String::new();
     if mode != "target" {
@@ -441,6 +450,10 @@ fn generate_list() -> String {
         &env_var("DIFFVIEW_EXCLUDE_FILE", ""),
         &env_var("DIFFVIEW_EXCLUDE", ""),
     );
+    let exclude_tests = read_file(
+        &env_var("DIFFVIEW_EXCLUDE_TESTS_FILE", ""),
+        &env_var("DIFFVIEW_EXCLUDE_TESTS", ""),
+    );
     let ws = read_file(&env_var("DIFFVIEW_WS_FILE", ""), "");
     let toplevel = env_var("DIFFVIEW_TOPLEVEL", "");
 
@@ -472,6 +485,13 @@ fn generate_list() -> String {
 
     if exclude_val == "true" {
         all_files.retain(|f| !f.contains("/generated/"));
+    }
+    if exclude_tests == "true" {
+        all_files.retain(|f| {
+            !f.rsplit('/')
+                .skip(1)
+                .any(|dir| matches!(dir, "test" | "tests" | "__tests__"))
+        });
     }
 
     let viewed = load_viewed();
@@ -748,8 +768,8 @@ fn cmd_toggle_sbs() -> i32 {
     0
 }
 
-fn cmd_toggle_exclude() -> i32 {
-    let path = env_var("DIFFVIEW_EXCLUDE_FILE", "");
+fn cmd_toggle_exclude(file_var: &str) -> i32 {
+    let path = env_var(file_var, "");
     let cur = read_file(&path, "");
     let new = if cur == "true" { "false" } else { "true" };
     write_file(&path, new);
@@ -1213,7 +1233,8 @@ fn dispatch(a: &Args) -> Option<i32> {
         "toggle" => cmd_toggle(&a.subcmd_args),
         "toggle-ws" => cmd_toggle_ws(),
         "toggle-sbs" => cmd_toggle_sbs(),
-        "toggle-exclude" => cmd_toggle_exclude(),
+        "toggle-exclude" => cmd_toggle_exclude("DIFFVIEW_EXCLUDE_FILE"),
+        "toggle-exclude-tests" => cmd_toggle_exclude("DIFFVIEW_EXCLUDE_TESTS_FILE"),
         "toggle-target" => cmd_toggle_target(&a.subcmd_args),
         "enter-filter" => cmd_enter_filter(),
         "resize" => cmd_resize(&a.subcmd_args),
@@ -1270,6 +1291,7 @@ fn setup_state_files(a: &Args) -> StateFiles {
         ("DIFFVIEW_CONTEXT_FILE", DEFAULT_CONTEXT.to_string()),
         ("DIFFVIEW_WS_FILE", env_var("DIFFVIEW_WS", "")),
         ("DIFFVIEW_EXCLUDE_FILE", env_var("DIFFVIEW_EXCLUDE", "false")),
+        ("DIFFVIEW_EXCLUDE_TESTS_FILE", env_var("DIFFVIEW_EXCLUDE_TESTS", "false")),
         ("DIFFVIEW_TARGET_FILE", env_var("DIFFVIEW_TARGET", "")),
         ("DIFFVIEW_SBS_FILE", sbs.to_string()),
         ("DIFFVIEW_MODE_FILE", mode.to_string()),
@@ -1338,6 +1360,7 @@ fn run_fzf(a: &Args) -> i32 {
         format!("v:execute-silent({} view {{2}})", me),
         format!("w:transform({} toggle-ws)", me),
         format!("x:transform({} toggle-exclude)", me),
+        format!("c:transform({} toggle-exclude-tests)", me),
         format!("g:transform({} toggle-target {{q}})", me),
         format!("s:transform({} toggle-sbs)", me),
         "q:abort".to_string(),
@@ -1435,7 +1458,7 @@ fn main() {
     let argv: Vec<String> = env::args().skip(1).collect();
     if argv.iter().any(|s| s == "--help") {
         println!("fzf-driven git diff viewer.");
-        println!("Usage: diffview [wsxmpt|~N ...]  (w=ws, s=sbs, x=excl-gen, m=merge-base, p=upstream, t=target picker, ~N=HEAD~N)");
+        println!("Usage: diffview [wsxcmpt|~N ...]  (w=ws, s=sbs, x=excl-gen, c=excl-tests, m=merge-base, p=upstream, t=target picker, ~N=HEAD~N)");
         std::process::exit(0);
     }
     let mut a = parse_args(&argv);
