@@ -6,6 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_CONTEXT: u32 = 4;
 const MAX_FILES: usize = 500;
@@ -1253,6 +1254,7 @@ fn dispatch(a: &Args) -> Option<i32> {
 
 // --- state files ---
 
+/// Removes the files on drop. `process::exit` runs no destructors: drop it first.
 struct StateFiles {
     paths: Vec<PathBuf>,
 }
@@ -1297,21 +1299,89 @@ fn setup_state_files(a: &Args) -> StateFiles {
         ("DIFFVIEW_MODE_FILE", mode.to_string()),
         ("DIFFVIEW_RECENT_LIMIT_FILE", "10".to_string()),
     ];
-    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut state = StateFiles { paths: Vec::new() };
     for (var, content) in entries {
         match make_temp_file(content) {
             Ok(p) => {
                 unsafe { env::set_var(var, &p) };
-                paths.push(p);
+                state.paths.push(p);
             }
             Err(e) => {
                 eprintln!("diffview: failed to create state file {}: {}", var, e);
+                drop(state);
                 std::process::exit(1);
             }
         }
     }
-    StateFiles { paths }
+    state
 }
+
+// --- stop signals ---
+
+#[derive(Default)]
+struct Stop {
+    signal: Option<i32>,
+    fzf_pid: Option<u32>,
+}
+
+/// How long fzf gets to restore the terminal. While it runs an editor for `o`,
+/// it acts on SIGTERM only once that editor closes.
+#[cfg(unix)]
+const FZF_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// On a stop signal, records it and ends fzf, which wakes the main thread to
+/// clean up and exit. Call before creating the state files.
+#[cfg(unix)]
+fn watch_signals() -> Arc<Mutex<Stop>> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+
+    fn signal_fzf(stop: &Stop, signal: i32) {
+        if let Some(pid) = stop.fzf_pid {
+            unsafe { libc::kill(pid as i32, signal) };
+        }
+    }
+
+    let stop = Arc::new(Mutex::new(Stop::default()));
+    let mut signals = match signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("diffview: failed to handle signals: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let shared = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        for signal in signals.forever() {
+            let mut stop = shared.lock().unwrap();
+            stop.signal.get_or_insert(signal);
+            signal_fzf(&stop, SIGTERM);
+            drop(stop);
+            std::thread::sleep(FZF_GRACE);
+            signal_fzf(&shared.lock().unwrap(), libc::SIGKILL);
+        }
+    });
+    stop
+}
+
+#[cfg(not(unix))]
+fn watch_signals() -> Arc<Mutex<Stop>> {
+    Arc::default()
+}
+
+/// Blocks until the child exits, leaving it a zombie so its pid stays taken.
+#[cfg(unix)]
+fn wait_unreaped(pid: u32) {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if rc == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_unreaped(_pid: u32) {}
 
 // --- run fzf ---
 
@@ -1323,7 +1393,7 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", escaped)
 }
 
-fn run_fzf(a: &Args) -> i32 {
+fn run_fzf(a: &Args, stop: &Mutex<Stop>) -> i32 {
     let me = shell_quote(&current_self());
 
     let (output, initial_prompt) = if a.target_mode {
@@ -1393,6 +1463,11 @@ fn run_fzf(a: &Args) -> i32 {
     }
     cmd.stdin(Stdio::piped());
 
+    // Spawns under the lock, so a signal is either seen here or finds the pid.
+    let mut guard = stop.lock().unwrap();
+    if let Some(signal) = guard.signal {
+        return 128 + signal;
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -1400,10 +1475,20 @@ fn run_fzf(a: &Args) -> i32 {
             return 127;
         }
     };
+    guard.fzf_pid = Some(child.id());
+    drop(guard);
     if let Some(mut sin) = child.stdin.take() {
         let _ = sin.write_all(output.as_bytes());
     }
-    match child.wait() {
+    wait_unreaped(child.id());
+    let mut guard = stop.lock().unwrap();
+    // Reaping frees the pid for reuse, so clear it first.
+    guard.fzf_pid = None;
+    let status = child.wait();
+    if let Some(signal) = guard.signal {
+        return 128 + signal;
+    }
+    match status {
         Ok(s) => s.code().unwrap_or(0),
         Err(_) => 1,
     }
@@ -1466,8 +1551,10 @@ fn main() {
     if let Some(rc) = dispatch(&a) {
         std::process::exit(rc);
     }
-    let _state = setup_state_files(&a);
-    let rc = run_fzf(&a);
+    let stop = watch_signals();
+    let state = setup_state_files(&a);
+    let rc = run_fzf(&a, &stop);
+    drop(state);
     std::process::exit(rc);
 }
 

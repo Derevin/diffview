@@ -4,9 +4,13 @@
 // only tests observable subprocess behavior.
 
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 mod common;
-use common::{Repo, State, Stubs, parse_list_rows, run, run_with, strip_ansi};
+use common::{Repo, State, Stubs, command, parse_list_rows, run, run_with, strip_ansi};
 
 // --- helpers ---
 
@@ -1305,4 +1309,192 @@ fn preview_respects_whitespace_flag() {
     let (out_w, _) = run_preview(&repo, &mut state2, &stubs, "init.txt", "HEAD", "-w", "false", "files");
     assert!(out_no_ws.contains("seed"));
     assert!(!out_w.contains("seed") || out_w.trim().is_empty());
+}
+
+// --- state files ---
+
+const STATE_VARS: [&str; 12] = [
+    "DIFFVIEW_SIZE_FILE",
+    "DIFFVIEW_SEND_FILE",
+    "DIFFVIEW_QUERY_FILE",
+    "DIFFVIEW_FILTER_FILE",
+    "DIFFVIEW_CONTEXT_FILE",
+    "DIFFVIEW_WS_FILE",
+    "DIFFVIEW_EXCLUDE_FILE",
+    "DIFFVIEW_EXCLUDE_TESTS_FILE",
+    "DIFFVIEW_TARGET_FILE",
+    "DIFFVIEW_SBS_FILE",
+    "DIFFVIEW_MODE_FILE",
+    "DIFFVIEW_RECENT_LIMIT_FILE",
+];
+
+/// Files directly under `$TMPDIR/diffview/`, so without the `blobs/` cache.
+fn state_files(tmpdir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(tmpdir.join("diffview"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+fn cached_blob(tmpdir: &Path) -> PathBuf {
+    let blob = tmpdir.join("diffview/blobs/cached.rs");
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, "cached\n").unwrap();
+    blob
+}
+
+fn send_signal(signal: &str, pid: &str) -> bool {
+    Command::new("kill")
+        .args([&format!("-{signal}"), pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn wait_for_exit(mut child: Child) -> ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    panic!("diffview still running after 20s");
+}
+
+#[test]
+fn launch_hands_fzf_its_state_files() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let state = State::new();
+    stubs.add(
+        "fzf",
+        &format!(
+            r#"cat >/dev/null
+for var in {}; do
+    [[ -f "${{!var}}" ]] && printf '%s\t%s\t%s\n' "$var" "${{!var}}" "$(<"${{!var}}")"
+done"#,
+            STATE_VARS.join(" ")
+        ),
+    );
+
+    for (args, expected) in [
+        ([].as_slice(), ["80", "", "", "", "4", "", "false", "false", "HEAD", "false", "files", "10"]),
+        (&["w", "x", "c", "s", "t"], ["80", "", "", "", "4", "-w", "true", "true", "HEAD", "true", "target", "10"]),
+    ] {
+        let r = run_with(&repo, &state, &stubs, args, &[("TMPDIR", state.dir.to_str().unwrap())]);
+        let rows: Vec<Vec<&str>> = r.stdout.lines().map(|l| l.split('\t').collect()).collect();
+        let vars: Vec<&str> = rows.iter().map(|row| row[0]).collect();
+        let contents: Vec<&str> = rows.iter().map(|row| row[2]).collect();
+        assert_eq!(vars, STATE_VARS, "args: {args:?}");
+        assert_eq!(contents, expected, "args: {args:?}");
+        for row in &rows {
+            assert_eq!(Path::new(row[1]).parent().unwrap(), state.dir.join("diffview"), "{}", row[0]);
+        }
+    }
+}
+
+#[test]
+fn fzf_exit_removes_state_files_and_keeps_its_status() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    for code in [0, 130] {
+        let state = State::new();
+        let blob = cached_blob(&state.dir);
+        stubs.add("fzf", &format!("cat >/dev/null; exit {code}"));
+        let r = run_with(&repo, &state, &stubs, &[], &[("TMPDIR", state.dir.to_str().unwrap())]);
+        assert_eq!(r.code, code, "{}", r.stderr);
+        assert_eq!(state_files(&state.dir), Vec::<PathBuf>::new(), "fzf exit {code}");
+        assert!(blob.exists());
+    }
+}
+
+/// Launches diffview with `sleep` for an fzf, signals diffview once that runs,
+/// and checks what is left. `setup` runs in the stub before it turns into `sleep`.
+fn check_signal_cleanup(signal: &str, number: i32, setup: &str) {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let state = State::new();
+    let blob = cached_blob(&state.dir);
+    let pid_file = stubs.logdir.join("fzf.pid");
+    stubs.add(
+        "fzf",
+        &format!("{setup}\necho $$ > {0}.tmp; mv {0}.tmp {0}; exec sleep 60", pid_file.display()),
+    );
+    let child = command(&repo, &state, &stubs, &[], &[("TMPDIR", state.dir.to_str().unwrap())])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !pid_file.exists() {
+        assert!(Instant::now() < deadline, "fzf never started");
+        sleep(Duration::from_millis(10));
+    }
+    let fzf_pid = fs::read_to_string(&pid_file).unwrap();
+    assert_eq!(state_files(&state.dir).len(), STATE_VARS.len());
+
+    assert!(send_signal(signal, &child.id().to_string()));
+    let status = wait_for_exit(child);
+
+    assert_eq!(status.code(), Some(128 + number), "SIG{signal}: {status}");
+    assert_eq!(state_files(&state.dir), Vec::<PathBuf>::new(), "SIG{signal}");
+    assert!(!send_signal("0", fzf_pid.trim()), "SIG{signal}: fzf still running");
+    assert!(blob.exists());
+}
+
+#[test]
+fn signal_removes_state_files_and_stops_fzf() {
+    for (signal, number) in [("HUP", 1), ("INT", 2), ("TERM", 15)] {
+        check_signal_cleanup(signal, number, "");
+    }
+}
+
+/// Real fzf acts on SIGTERM only once the editor it runs for `o` has closed.
+#[test]
+fn signal_stops_an_fzf_that_does_not_react_to_sigterm() {
+    check_signal_cleanup("TERM", 15, "trap '' TERM");
+}
+
+/// A file already there under diffview's pid makes the fourth creation fail.
+#[test]
+fn failed_setup_removes_the_state_files_it_made() {
+    let repo = Repo::new();
+    let state = State::new();
+    fs::create_dir(state.dir.join("diffview")).unwrap();
+    let out = Command::new("bash")
+        .args(["-c", r#"touch "$TMPDIR/diffview/$$-3"; exec "$0""#, common::BIN])
+        .current_dir(&repo.path)
+        .env("TMPDIR", &state.dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let left = state_files(&state.dir);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].to_string_lossy().ends_with("-3"), "{left:?}");
+}
+
+/// The git stub signals diffview from the first git call made once the state
+/// files exist, which is before fzf starts.
+#[test]
+fn signal_before_fzf_starts_removes_state_files() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let state = State::new();
+    stubs.add("fzf", "exec sleep 60");
+    stubs.add(
+        "git",
+        r#"compgen -G "$TMPDIR/diffview/$PPID-*" >/dev/null && kill -TERM "$PPID"
+PATH=${PATH#*:} exec git "$@""#,
+    );
+
+    let child = command(&repo, &state, &stubs, &[], &[("TMPDIR", state.dir.to_str().unwrap())])
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(child);
+
+    assert_eq!(status.code(), Some(143), "{status}");
+    assert_eq!(state_files(&state.dir), Vec::<PathBuf>::new());
 }

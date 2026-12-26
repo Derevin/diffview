@@ -185,6 +185,21 @@ pub fn run_with(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> RunResult {
+    let out: Output = command(repo, state, stubs, args, extra_env).output().unwrap();
+    RunResult {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: out.status.code().unwrap_or(-1),
+    }
+}
+
+pub fn command(
+    repo: &Repo,
+    state: &State,
+    stubs: &Stubs,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.args(args).current_dir(&repo.path);
 
@@ -202,12 +217,7 @@ pub fn run_with(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out: Output = cmd.output().unwrap();
-    RunResult {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-    }
+    cmd
 }
 
 pub fn parse_list_rows(stdout: &str) -> Vec<(String, String)> {

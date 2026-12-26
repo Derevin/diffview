@@ -6,6 +6,10 @@ edition = "2024"
 [dependencies]
 sha1 = "0.10"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
+
 [dev-dependencies]
 tempfile = "3"
 
