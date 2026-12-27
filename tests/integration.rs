@@ -1458,22 +1458,45 @@ fn signal_stops_an_fzf_that_does_not_react_to_sigterm() {
     check_signal_cleanup("TERM", 15, "trap '' TERM");
 }
 
-/// A file already there under diffview's pid makes the fourth creation fail.
+/// A file size limit makes the write of one long value fail, after others worked.
 #[test]
 fn failed_setup_removes_the_state_files_it_made() {
     let repo = Repo::new();
     let state = State::new();
-    fs::create_dir(state.dir.join("diffview")).unwrap();
     let out = Command::new("bash")
-        .args(["-c", r#"touch "$TMPDIR/diffview/$$-3"; exec "$0""#, common::BIN])
+        .args(["-c", r#"trap '' XFSZ; ulimit -f 1; exec "$0""#, common::BIN])
         .current_dir(&repo.path)
+        .env("TMPDIR", &state.dir)
+        .env("DIFFVIEW_TARGET", "x".repeat(4096))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("DIFFVIEW_TARGET_FILE"), "{stderr}");
+    assert_eq!(state_files(&state.dir), Vec::<PathBuf>::new());
+}
+
+/// SIGKILL leaves the files behind, and a later run can get the same pid.
+#[test]
+fn launch_skips_a_state_file_left_under_its_pid() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let state = State::new();
+    stubs.add("fzf", "cat >/dev/null; echo ran");
+    fs::create_dir(state.dir.join("diffview")).unwrap();
+    let path = format!("{}:{}", stubs.dir.display(), std::env::var("PATH").unwrap());
+    let out = Command::new("bash")
+        .args(["-c", r#"echo stale > "$TMPDIR/diffview/$$-3"; exec "$0""#, common::BIN])
+        .current_dir(&repo.path)
+        .env("PATH", path)
         .env("TMPDIR", &state.dir)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout, b"ran\n");
     let left = state_files(&state.dir);
     assert_eq!(left.len(), 1, "{left:?}");
-    assert!(left[0].to_string_lossy().ends_with("-3"), "{left:?}");
+    assert_eq!(fs::read_to_string(&left[0]).unwrap(), "stale\n");
 }
 
 /// The git stub signals diffview from the first git call made once the state
