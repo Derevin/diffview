@@ -148,6 +148,24 @@ esac"#,
 }
 
 #[test]
+fn send_uses_the_caller_captured_by_the_popup() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    state.file("DIFFVIEW_QUERY_FILE", "explain this");
+    state.setenv("POPUP_CALLER_PANE", "%42");
+    stubs.record("tmux", r#"
+if [[ "$1" == show-environment ]]; then echo "DIFFVIEW_CALLER=%43"; fi
+"#);
+    let r = run(&repo, &state, &stubs, &["send"]);
+    assert_eq!(r.code, 0);
+    assert_eq!(stubs.calls("tmux"), [
+        vec!["send-keys", "-t", "%42", "-l", "explain this"],
+        vec!["send-keys", "-t", "%42", "Enter"],
+    ]);
+}
+
+#[test]
 fn cmd_send_strips_tmux_from_env() {
     let repo = Repo::new();
     let stubs = Stubs::new();
@@ -593,7 +611,8 @@ fn cmd_enter_action_target_mode_picks_target() {
     );
     assert_eq!(fs::read_to_string(&target_file).unwrap(), "abc123^..abc123");
     assert!(r.stdout.contains("change-prompt(diffview> )"));
-    assert!(r.stdout.contains("change-query(previous-filter)"));
+    assert!(r.stdout.contains("disable-search+transform-query("));
+    assert!(r.stdout.contains("rebind(load,"));
 }
 
 #[test]
@@ -701,7 +720,8 @@ fn cmd_escape_action_from_target_switches_to_files() {
 
     let r = run(&repo, &state, &stubs, &["escape-action", "target> "]);
     assert_eq!(fs::read_to_string(&mode).unwrap(), "files");
-    assert!(r.stdout.contains("change-query(saved-filter)"));
+    assert!(r.stdout.contains("disable-search+transform-query("));
+    assert!(r.stdout.contains("rebind(load,"));
     assert!(r.stdout.contains("change-prompt(diffview> )"));
 }
 
@@ -1399,6 +1419,27 @@ done"#,
 }
 
 #[test]
+fn nested_launch_initializes_against_its_own_repo() {
+    let outer = Repo::new();
+    let inner = Repo::new();
+    let base = inner.git(&["rev-parse", "HEAD"]).trim().to_string();
+    inner.git(&["checkout", "-qb", "feature"]);
+    inner.write("init.txt", "changed\n");
+    inner.commit_all("Advance feature");
+    let stubs = Stubs::new();
+    stubs.add("fzf", r#"cat >/dev/null
+printf '%s\n' "$(<"$DIFFVIEW_TARGET_FILE")" "$(<"$DIFFVIEW_WS_FILE")" \
+    "$(<"$DIFFVIEW_EXCLUDE_FILE")" "$DIFFVIEW_TOPLEVEL" "$DIFFVIEW_VIEWED""#);
+    let mut state = State::new();
+    state.setenv("DIFFVIEW_TARGET", "HEAD");
+    state.setenv("DIFFVIEW_TOPLEVEL", outer.path.to_str().unwrap());
+    state.setenv("DIFFVIEW_VIEWED", outer.path.join(".git/diff-viewed").to_str().unwrap());
+    let r = run(&inner, &state, &stubs, &["m", "w", "x"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, format!("{base}\n-w\ntrue\n{}\n.git/diff-viewed\n", inner.path.display()));
+}
+
+#[test]
 fn fzf_exit_removes_state_files_and_keeps_its_status() {
     let repo = Repo::new();
     let stubs = Stubs::new();
@@ -1463,11 +1504,16 @@ fn signal_stops_an_fzf_that_does_not_react_to_sigterm() {
 fn failed_setup_removes_the_state_files_it_made() {
     let repo = Repo::new();
     let state = State::new();
+    let stubs = Stubs::new();
+    stubs.add("git", r#"if [[ "$1" == merge-base ]]; then printf '%04096d\n' 1; else exec /usr/bin/git "$@"; fi"#);
+    stubs.add("fzf", "cat >/dev/null");
+    let path = format!("{}:{}", stubs.dir.display(), std::env::var("PATH").unwrap());
     let out = Command::new("bash")
-        .args(["-c", r#"trap '' XFSZ; ulimit -f 1; exec "$0""#, common::BIN])
+        .args(["-c", r#"trap '' XFSZ; ulimit -f 1; exec "$0" m"#, common::BIN])
         .current_dir(&repo.path)
+        .env("PATH", path)
         .env("TMPDIR", &state.dir)
-        .env("DIFFVIEW_TARGET", "x".repeat(4096))
+        .env("DIFFVIEW_TARGET", "HEAD")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);

@@ -142,7 +142,7 @@ fn parse_args(argv: &[String]) -> Args {
 // --- initial state (env vars) ---
 
 fn init_state(a: &mut Args) {
-    if env::var("DIFFVIEW_TARGET").is_ok() {
+    if !a.subcmd.is_empty() && env::var("DIFFVIEW_TARGET").is_ok() {
         return;
     }
     let head_target = "HEAD";
@@ -853,16 +853,18 @@ fn cmd_send() -> i32 {
     let query = read_file(&env_var("DIFFVIEW_QUERY_FILE", ""), "");
     let mut tmux_env: HashMap<String, String> = env::vars().collect();
     tmux_env.remove("TMUX");
-    let caller_out = match Command::new("tmux")
-        .args(["show-environment", "-g", "DIFFVIEW_CALLER"])
-        .env_clear()
-        .envs(&tmux_env)
-        .output()
-    {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        Err(_) => String::new(),
+    let caller = match env::var_os("POPUP_CALLER_PANE") {
+        Some(pane) => pane.to_string_lossy().into_owned(),
+        None => Command::new("tmux")
+            .args(["show-environment", "-g", "DIFFVIEW_CALLER"])
+            .env_clear()
+            .envs(&tmux_env)
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim()
+                .strip_prefix("DIFFVIEW_CALLER=").map(str::to_owned))
+            .unwrap_or_default(),
     };
-    let caller = caller_out.split_once('=').map(|(_, v)| v.to_string()).unwrap_or_default();
     if !query.is_empty() && !caller.is_empty() {
         let msg = if !file.is_empty() {
             format!("In {}: {}", file, query)
@@ -1115,6 +1117,17 @@ fn cmd_view(args: &[String]) -> i32 {
     }
 }
 
+fn restore_file_picker(me: &str, typing: &str) {
+    write_file(&env_var("DIFFVIEW_MODE_FILE", ""), "files");
+    // With search disabled a changed query doesn't filter; the load bind searches for it.
+    println!(
+        "disable-search+transform-query(cat \"$DIFFVIEW_FILTER_FILE\")\
++reload-sync({0} list)+rebind(load,{1})+change-prompt(diffview> )\
++refresh-preview+first+change-header({2})+change-ghost({3})",
+        me, typing, header(), VIEW_GHOST
+    );
+}
+
 fn cmd_enter_action(args: &[String]) -> i32 {
     let prompt = args.first().cloned().unwrap_or_default();
     let query = args.get(1).cloned().unwrap_or_default();
@@ -1135,14 +1148,7 @@ fn cmd_enter_action(args: &[String]) -> i32 {
             return 0;
         }
         write_file(&env_var("DIFFVIEW_TARGET_FILE", ""), &file);
-        write_file(&env_var("DIFFVIEW_MODE_FILE", ""), "files");
-        let saved = read_file(&env_var("DIFFVIEW_FILTER_FILE", ""), "");
-        println!(
-            "reload-sync({0} list)+disable-search+rebind({1})\
-+change-prompt(diffview> )+change-query({2})+refresh-preview+first\
-+change-header({3})+change-ghost({4})",
-            me, typing, saved, header(), VIEW_GHOST
-        );
+        restore_file_picker(&me, &typing);
         return 0;
     }
 
@@ -1194,14 +1200,7 @@ fn cmd_escape_action(args: &[String]) -> i32 {
         return 0;
     }
     if prompt.starts_with("target") {
-        write_file(&env_var("DIFFVIEW_MODE_FILE", ""), "files");
-        let saved = read_file(&env_var("DIFFVIEW_FILTER_FILE", ""), "");
-        println!(
-            "reload-sync({0} list)+disable-search+rebind({1})\
-+change-prompt(diffview> )+change-query({2})+refresh-preview+first\
-+change-header({3})+change-ghost({4})",
-            me, typing, saved, header(), VIEW_GHOST
-        );
+        restore_file_picker(&me, &typing);
         return 0;
     }
     if prompt.starts_with("send") {
@@ -1429,7 +1428,10 @@ fn run_fzf(a: &Args, stop: &Mutex<Stop>) -> i32 {
             "ctrl-down:execute-silent({0} context -3)+reload-sync({0} list)+refresh-preview",
             me
         ),
-        "start:disable-search".to_string(),
+        "start:disable-search+unbind(load)".to_string(),
+        // One-shot, armed by restore_file_picker. fzf drops a search made in the same
+        // action list as a query change, so it waits for the reload.
+        "load:unbind(load)+transform-search(cat \"$DIFFVIEW_FILTER_FILE\")".to_string(),
         format!("{}:ignore", IGNORE_KEYS),
         format!(
             "o:execute({0} open {{2}})+reload-sync({0} list)+refresh-preview",
