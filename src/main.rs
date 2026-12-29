@@ -886,7 +886,7 @@ fn cmd_send() -> i32 {
             query.clone()
         };
         let _ = Command::new("tmux")
-            .args(["send-keys", "-t", &caller, "-l", &msg])
+            .args(["send-keys", "-t", &caller, "-l", "--", &msg])
             .env_clear()
             .envs(&tmux_env)
             .status();

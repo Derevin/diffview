@@ -143,6 +143,50 @@ fn cmd_send_no_query_returns_zero() {
 }
 
 #[test]
+fn cmd_send_delivers_dash_leading_queries_to_the_pane() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    let socket = state.dir.join("tmux.sock");
+    let received = state.dir.join("received");
+    fs::write(&received, "").unwrap();
+    let pane = Command::new("tmux")
+        .env_remove("TMUX")
+        .args(["-f", "/dev/null", "-S"])
+        .arg(&socket)
+        .args(["new-session", "-d", "-P", "-F", "#{pane_id}", "bash", "-c"])
+        .arg(r#"for i in 1 2 3; do
+    IFS= read -r -t 10 line || exit 1
+    printf '%s\n' "$line"
+done > "$1""#)
+        .arg("bash")
+        .arg(&received)
+        .output()
+        .unwrap();
+    assert!(pane.status.success(), "{}", String::from_utf8_lossy(&pane.stderr));
+    state.setenv("POPUP_CALLER_PANE", std::str::from_utf8(&pane.stdout).unwrap().trim());
+    state.setenv("DIFFVIEW_TEST_TMUX_SOCKET", socket.to_str().unwrap());
+    stubs.add("tmux", r#"PATH=${PATH#*:} exec tmux -S "$DIFFVIEW_TEST_TMUX_SOCKET" "$@""#);
+
+    for (file, query) in [("", "- why this"), ("", "--help"), ("src/foo.py", "--help")] {
+        state.file("DIFFVIEW_SEND_FILE", file);
+        state.file("DIFFVIEW_QUERY_FILE", query);
+        let r = run(&repo, &state, &stubs, &["send"]);
+        assert_eq!(r.code, 0, "{query}: {}", r.stderr);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let submitted = loop {
+        let submitted = fs::read_to_string(&received).unwrap();
+        if submitted.bytes().filter(|&b| b == b'\n').count() >= 3 || Instant::now() >= deadline {
+            break submitted;
+        }
+        sleep(Duration::from_millis(10));
+    };
+    assert_eq!(submitted, "- why this\n--help\nIn src/foo.py: --help\n");
+}
+
+#[test]
 fn cmd_send_with_query_calls_tmux() {
     let repo = Repo::new();
     let stubs = Stubs::new();
@@ -160,7 +204,7 @@ esac"#,
     let calls = stubs.calls("tmux");
     assert_eq!(
         calls[1],
-        vec!["send-keys", "-t", "%42", "-l", "In src/foo.py: explain this"]
+        vec!["send-keys", "-t", "%42", "-l", "--", "In src/foo.py: explain this"]
     );
     assert_eq!(calls[2], vec!["send-keys", "-t", "%42", "Enter"]);
 }
@@ -178,7 +222,7 @@ if [[ "$1" == show-environment ]]; then echo "DIFFVIEW_CALLER=%43"; fi
     let r = run(&repo, &state, &stubs, &["send"]);
     assert_eq!(r.code, 0);
     assert_eq!(stubs.calls("tmux"), [
-        vec!["send-keys", "-t", "%42", "-l", "explain this"],
+        vec!["send-keys", "-t", "%42", "-l", "--", "explain this"],
         vec!["send-keys", "-t", "%42", "Enter"],
     ]);
 }
