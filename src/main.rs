@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 const DEFAULT_CONTEXT: u32 = 4;
 const MAX_FILES: usize = 500;
-const UNPREFIXED_KEYS: &str = "w,x,c,s,g,o,v,q,/";
-const IGNORE_KEYS: &str = "a,b,d,e,f,h,i,j,k,l,m,n,p,r,t,u,y,z,\
+const UNPREFIXED_KEYS: &str = "w,x,c,s,g,o,v,q,/,j,k";
+const IGNORE_KEYS: &str = "a,b,d,e,f,h,i,l,m,n,p,r,t,u,y,z,\
 A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,\
 0,1,2,3,4,5,6,7,8,9,space";
 const VIEW_GHOST: &str = "/ to filter";
@@ -823,19 +823,19 @@ fn cmd_load_action(args: &[String]) -> i32 {
     0
 }
 
-// Prompts where the user types into the query line, so arrows belong to its cursor.
 fn is_text_prompt(prompt: &str) -> bool {
     prompt.starts_with("filter") || prompt.starts_with("send")
 }
 
 fn cmd_nav(args: &[String]) -> i32 {
-    let left = args.first().is_some_and(|d| d == "left");
+    let direction = args.first().map(String::as_str).unwrap_or_default();
     let prompt = args.get(1).map(String::as_str).unwrap_or_default();
-    let action = match (is_text_prompt(prompt), left) {
-        (true, true) => "backward-char",
-        (true, false) => "forward-char",
-        (false, true) => "up",
-        (false, false) => "down",
+    let action = match direction {
+        "left" if is_text_prompt(prompt) => "backward-char",
+        "right" if is_text_prompt(prompt) => "forward-char",
+        // The message goes to the file selected when send> opened; arrows would show another file's diff.
+        "up" | "down" if !prompt.starts_with("send") => direction,
+        _ => return 0,
     };
     println!("{}", action);
     0
@@ -1418,9 +1418,14 @@ fn run_fzf(a: &Args, stop: &Mutex<Stop>) -> i32 {
     let binds: Vec<String> = vec![
         "ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up".to_string(),
         "page-down:preview-page-down,page-up:preview-page-up".to_string(),
+        format!("up:transform({} nav up {{fzf:prompt}})", me),
+        format!("down:transform({} nav down {{fzf:prompt}})", me),
         format!("left:transform({} nav left {{fzf:prompt}})", me),
         format!("right:transform({} nav right {{fzf:prompt}})", me),
-        "up:preview-up,down:preview-down".to_string(),
+        "j:preview-down".to_string(),
+        "k:preview-up".to_string(),
+        "shift-up:preview-up".to_string(),
+        "shift-down:preview-down".to_string(),
         "shift-left:backward-char,shift-right:forward-char".to_string(),
         format!("ctrl-right:transform({} resize -3 {{fzf:prompt}})", me),
         format!("ctrl-left:transform({} resize +3 {{fzf:prompt}})", me),

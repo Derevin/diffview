@@ -121,11 +121,21 @@ fn cmd_nav_in_text_prompts_moves_cursor() {
 }
 
 #[test]
-fn cmd_nav_in_list_prompts_moves_selection() {
+fn cmd_nav_in_list_prompts_ignores_horizontal_arrows() {
     for prompt in ["diffview> ", "target> "] {
-        assert_eq!(nav("left", prompt), "up", "{prompt}");
-        assert_eq!(nav("right", prompt), "down", "{prompt}");
+        assert_eq!(nav("left", prompt), "", "{prompt}");
+        assert_eq!(nav("right", prompt), "", "{prompt}");
     }
+}
+
+#[test]
+fn cmd_nav_moves_selection_vertically_except_in_send() {
+    for prompt in ["diffview> ", "target> ", "filter> "] {
+        assert_eq!(nav("up", prompt), "up", "{prompt}");
+        assert_eq!(nav("down", prompt), "down", "{prompt}");
+    }
+    assert_eq!(nav("up", "send> "), "");
+    assert_eq!(nav("down", "send> "), "");
 }
 
 // --- cmd_send ---
@@ -1420,6 +1430,128 @@ fn preview_respects_whitespace_flag() {
     let (out_w, _) = run_preview(&repo, &mut state2, &stubs, "init.txt", "HEAD", "-w", "false", "files");
     assert!(out_no_ws.contains("seed"));
     assert!(!out_w.contains("seed") || out_w.trim().is_empty());
+}
+
+// --- fzf launch ---
+
+fn launch_binds() -> Vec<String> {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let state = State::new();
+    stubs.add(
+        "fzf",
+        r#"cat >/dev/null
+while (($#)); do
+    if [[ $1 == --bind ]]; then
+        printf '%s\n' "$2"
+        shift
+    fi
+    shift
+done"#,
+    );
+    let r = run_with(&repo, &state, &stubs, &[], &[("TMPDIR", state.dir.to_str().unwrap())]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let me = fs::canonicalize(common::BIN).unwrap();
+    let me = me.to_str().unwrap();
+    let quoted = format!("'{}'", me.replace('\'', "'\\''"));
+    r.stdout
+        .lines()
+        .map(|line| line.replace(&quoted, "diffview").replace(me, "diffview"))
+        .collect()
+}
+
+#[test]
+fn launch_pins_unchanged_bindings() {
+    let mut actual: Vec<_> = launch_binds()
+        .into_iter()
+        .filter_map(|bind| {
+            let (keys, action) = bind.split_once(':').unwrap();
+            if matches!(keys, "up" | "down" | "left" | "right" | "j" | "k" | "shift-up" | "shift-down") {
+                return None;
+            }
+            if action == "ignore" {
+                let keys: Vec<_> = keys.split(',').filter(|key| !matches!(*key, "j" | "k")).collect();
+                return Some(format!("{}:ignore", keys.join(",")));
+            }
+            Some(bind)
+        })
+        .collect();
+    actual.sort();
+    let mut expected = [
+        "ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up",
+        "page-down:preview-page-down,page-up:preview-page-up",
+        "shift-left:backward-char,shift-right:forward-char",
+        "ctrl-right:transform(diffview resize -3 {fzf:prompt})",
+        "ctrl-left:transform(diffview resize +3 {fzf:prompt})",
+        "focus:reload-sync(diffview list)",
+        "ctrl-up:execute-silent(diffview context +3)+reload-sync(diffview list)+refresh-preview",
+        "ctrl-down:execute-silent(diffview context -3)+reload-sync(diffview list)+refresh-preview",
+        "start:disable-search",
+        "load:transform(diffview load-action {fzf:prompt})",
+        "a,b,d,e,f,h,i,l,m,n,p,r,t,u,y,z,\
+A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,\
+0,1,2,3,4,5,6,7,8,9,space:ignore",
+        "o:execute(diffview open {2})+reload-sync(diffview list)+refresh-preview",
+        "v:execute-silent(diffview view {2})",
+        "w:transform(diffview toggle-ws)",
+        "x:transform(diffview toggle-exclude)",
+        "c:transform(diffview toggle-exclude-tests)",
+        "g:transform(diffview toggle-target {q})",
+        "s:transform(diffview toggle-sbs)",
+        "q:abort",
+        "/:transform(diffview enter-filter {fzf:prompt})",
+        "enter:transform(diffview enter-action {fzf:prompt} {q} {2})",
+        "esc:transform(diffview escape-action {fzf:prompt})",
+        "tab:execute-silent(diffview toggle {2})+reload-sync(diffview list)+transform([[ {1} == ✓* ]] || echo down)",
+    ];
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn launch_binds_navigation_keys() {
+    let binds = launch_binds();
+    for (key, action) in [
+        ("up", "transform(diffview nav up {fzf:prompt})"),
+        ("down", "transform(diffview nav down {fzf:prompt})"),
+        ("left", "transform(diffview nav left {fzf:prompt})"),
+        ("right", "transform(diffview nav right {fzf:prompt})"),
+        ("j", "preview-down"),
+        ("k", "preview-up"),
+        ("shift-up", "preview-up"),
+        ("shift-down", "preview-down"),
+    ] {
+        let actions: Vec<_> = binds
+            .iter()
+            .filter_map(|bind| {
+                let (keys, action) = bind.split_once(':').unwrap();
+                keys.split(',').any(|name| name == key).then_some(action)
+            })
+            .collect();
+        assert_eq!(actions, [action], "{key}");
+    }
+
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    state.file("DIFFVIEW_MODE_FILE", "files");
+    for (args, action) in [
+        (["enter-filter"].as_slice(), "unbind"),
+        (&["enter-action", "diffview> ", "", "init.txt"], "unbind"),
+        (&["escape-action", "filter> "], "rebind"),
+        (&["escape-action", "send> "], "rebind"),
+        (&["enter-action", "send> ", "", "init.txt"], "rebind"),
+    ] {
+        let r = run(&repo, &state, &stubs, args);
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+        let (keys, _) = r.stdout
+            .split_once(&format!("{action}("))
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .unwrap_or_else(|| panic!("{args:?}: {}", r.stdout));
+        for key in ["j", "k"] {
+            assert!(keys.split(',').any(|name| name == key), "{args:?}: {action} missing {key}");
+        }
+    }
 }
 
 // --- state files ---
