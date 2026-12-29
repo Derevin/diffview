@@ -15,6 +15,7 @@ const IGNORE_KEYS: &str = "a,b,d,e,f,h,i,j,k,l,m,n,p,r,t,u,y,z,\
 A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z,\
 0,1,2,3,4,5,6,7,8,9,space";
 const VIEW_GHOST: &str = "/ to filter";
+const RESTORE_FILTER_QUERY: &str = r#"transform-query(cat "$DIFFVIEW_FILTER_FILE")"#;
 const SHORTEN_KEEP: usize = 0;
 
 fn all_typing_keys() -> String {
@@ -24,7 +25,7 @@ fn all_typing_keys() -> String {
 const SUBCOMMANDS: &[&str] = &[
     "list", "toggle", "resize", "nav", "send", "enter-action", "escape-action",
     "context", "open", "view", "toggle-ws", "toggle-exclude", "toggle-exclude-tests",
-    "toggle-sbs", "toggle-target", "enter-filter", "preview", "header",
+    "toggle-sbs", "toggle-target", "enter-filter", "load-action", "preview", "header",
 ];
 
 // --- subprocess helpers ---
@@ -809,6 +810,16 @@ fn cmd_enter_filter() -> i32 {
     0
 }
 
+fn cmd_load_action(args: &[String]) -> i32 {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("diffview> " | "send> ")
+    ) {
+        println!(r#"transform-search(cat "$DIFFVIEW_FILTER_FILE")"#);
+    }
+    0
+}
+
 // Prompts where the user types into the query line, so arrows belong to its cursor.
 fn is_text_prompt(prompt: &str) -> bool {
     prompt.starts_with("filter") || prompt.starts_with("send")
@@ -1119,12 +1130,18 @@ fn cmd_view(args: &[String]) -> i32 {
 
 fn restore_file_picker(me: &str, typing: &str) {
     write_file(&env_var("DIFFVIEW_MODE_FILE", ""), "files");
-    // With search disabled a changed query doesn't filter; the load bind searches for it.
     println!(
-        "disable-search+transform-query(cat \"$DIFFVIEW_FILTER_FILE\")\
-+reload-sync({0} list)+rebind(load,{1})+change-prompt(diffview> )\
-+refresh-preview+first+change-header({2})+change-ghost({3})",
-        me, typing, header(), VIEW_GHOST
+        "disable-search+{RESTORE_FILTER_QUERY}+reload-sync({me} list)\
++rebind({typing})+change-prompt(diffview> )+refresh-preview+first\
++change-header({})+change-ghost({VIEW_GHOST})",
+        header()
+    );
+}
+
+fn leave_send_prompt(typing: &str) {
+    println!(
+        "disable-search+rebind({typing})+change-prompt(diffview> )\
++{RESTORE_FILTER_QUERY}+change-ghost({VIEW_GHOST})"
     );
 }
 
@@ -1153,21 +1170,11 @@ fn cmd_enter_action(args: &[String]) -> i32 {
     }
 
     if prompt.starts_with("send") {
-        let saved = read_file(&env_var("DIFFVIEW_FILTER_FILE", ""), "");
         if !query.is_empty() {
             write_file(&env_var("DIFFVIEW_QUERY_FILE", ""), &query);
-            println!(
-                "execute-silent({0} send)+disable-search+rebind({1})\
-+change-prompt(diffview> )+change-query({2})+change-ghost({3})",
-                me, typing, saved, VIEW_GHOST
-            );
-        } else {
-            println!(
-                "disable-search+rebind({0})+change-prompt(diffview> )\
-+change-query({1})+change-ghost({2})",
-                typing, saved, VIEW_GHOST
-            );
+            print!("execute-silent({me} send)+");
         }
+        leave_send_prompt(&typing);
         return 0;
     }
 
@@ -1192,6 +1199,9 @@ fn cmd_escape_action(args: &[String]) -> i32 {
                 typing, VIEW_GHOST
             );
         } else {
+            // Not an argument: main answers any --help with its usage text.
+            let query = env_var("FZF_QUERY", "");
+            write_file(&env_var("DIFFVIEW_FILTER_FILE", ""), &query);
             println!(
                 "disable-search+rebind({})+change-prompt(diffview> )+change-ghost({})",
                 typing, VIEW_GHOST
@@ -1204,12 +1214,7 @@ fn cmd_escape_action(args: &[String]) -> i32 {
         return 0;
     }
     if prompt.starts_with("send") {
-        let saved = read_file(&env_var("DIFFVIEW_FILTER_FILE", ""), "");
-        println!(
-            "disable-search+rebind({0})+change-prompt(diffview> )\
-+change-query({1})+change-ghost({2})",
-            typing, saved, VIEW_GHOST
-        );
+        leave_send_prompt(&typing);
     }
     0
 }
@@ -1237,6 +1242,7 @@ fn dispatch(a: &Args) -> Option<i32> {
         "toggle-exclude-tests" => cmd_toggle_exclude("DIFFVIEW_EXCLUDE_TESTS_FILE"),
         "toggle-target" => cmd_toggle_target(&a.subcmd_args),
         "enter-filter" => cmd_enter_filter(),
+        "load-action" => cmd_load_action(&a.subcmd_args),
         "resize" => cmd_resize(&a.subcmd_args),
         "nav" => cmd_nav(&a.subcmd_args),
         "send" => cmd_send(),
@@ -1428,10 +1434,9 @@ fn run_fzf(a: &Args, stop: &Mutex<Stop>) -> i32 {
             "ctrl-down:execute-silent({0} context -3)+reload-sync({0} list)+refresh-preview",
             me
         ),
-        "start:disable-search+unbind(load)".to_string(),
-        // One-shot, armed by restore_file_picker. fzf drops a search made in the same
-        // action list as a query change, so it waits for the reload.
-        "load:unbind(load)+transform-search(cat \"$DIFFVIEW_FILTER_FILE\")".to_string(),
+        "start:disable-search".to_string(),
+        // Changing the query clears fzf's explicit search, so reapply it on load.
+        format!("load:transform({} load-action {{fzf:prompt}})", me),
         format!("{}:ignore", IGNORE_KEYS),
         format!(
             "o:execute({0} open {{2}})+reload-sync({0} list)+refresh-preview",

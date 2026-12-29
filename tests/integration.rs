@@ -612,7 +612,7 @@ fn cmd_enter_action_target_mode_picks_target() {
     assert_eq!(fs::read_to_string(&target_file).unwrap(), "abc123^..abc123");
     assert!(r.stdout.contains("change-prompt(diffview> )"));
     assert!(r.stdout.contains("disable-search+transform-query("));
-    assert!(r.stdout.contains("rebind(load,"));
+    assert!(!r.stdout.contains("rebind(load,"));
 }
 
 #[test]
@@ -648,7 +648,7 @@ fn cmd_enter_action_send_prompt_with_query_triggers_send() {
     assert_eq!(fs::read_to_string(&query_file).unwrap(), "the question");
     assert!(r.stdout.contains("execute-silent"));
     assert!(r.stdout.contains("send"));
-    assert!(r.stdout.contains("change-query(saved)"));
+    assert!(r.stdout.contains("transform-query(cat \"$DIFFVIEW_FILTER_FILE\")"));
 }
 
 #[test]
@@ -666,6 +666,7 @@ fn cmd_enter_action_send_prompt_without_query_just_restores() {
     );
     assert!(!r.stdout.contains("execute-silent"));
     assert!(r.stdout.contains("change-prompt(diffview> )"));
+    assert!(r.stdout.contains("transform-query(cat \"$DIFFVIEW_FILTER_FILE\")"));
 }
 
 #[test]
@@ -695,8 +696,11 @@ fn cmd_escape_action_from_filter_returns_to_diffview() {
     let stubs = Stubs::new();
     let mut state = State::new();
     state.file("DIFFVIEW_MODE_FILE", "files");
+    let filter = state.file("DIFFVIEW_FILTER_FILE", "");
+    state.setenv("FZF_QUERY", "--help");
     let r = run(&repo, &state, &stubs, &["escape-action", "filter> "]);
     assert!(r.stdout.contains("change-prompt(diffview> )"));
+    assert_eq!(fs::read_to_string(&filter).unwrap(), "--help");
 }
 
 #[test]
@@ -721,7 +725,7 @@ fn cmd_escape_action_from_target_switches_to_files() {
     let r = run(&repo, &state, &stubs, &["escape-action", "target> "]);
     assert_eq!(fs::read_to_string(&mode).unwrap(), "files");
     assert!(r.stdout.contains("disable-search+transform-query("));
-    assert!(r.stdout.contains("rebind(load,"));
+    assert!(!r.stdout.contains("rebind(load,"));
     assert!(r.stdout.contains("change-prompt(diffview> )"));
 }
 
@@ -734,7 +738,25 @@ fn cmd_escape_action_from_send_restores() {
     state.file("DIFFVIEW_FILTER_FILE", "back-to-this");
     let r = run(&repo, &state, &stubs, &["escape-action", "send> "]);
     assert!(r.stdout.contains("change-prompt(diffview> )"));
-    assert!(r.stdout.contains("change-query(back-to-this)"));
+    assert!(r.stdout.contains("transform-query(cat \"$DIFFVIEW_FILTER_FILE\")"));
+}
+
+#[test]
+fn load_action_searches_for_the_file_filter() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let state = State::new();
+    let search = r#"transform-search(cat "$DIFFVIEW_FILTER_FILE")"#;
+    for (prompt, action) in [
+        ("diffview> ", search),
+        ("send> ", search),
+        ("target> ", ""),
+        ("filter> ", ""),
+    ] {
+        let r = run(&repo, &state, &stubs, &["load-action", prompt]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout.trim_end(), action, "{prompt}");
+    }
 }
 
 // --- cmd_enter_filter ---
