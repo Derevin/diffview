@@ -23,7 +23,7 @@ fn all_typing_keys() -> String {
 }
 
 const SUBCOMMANDS: &[&str] = &[
-    "list", "toggle", "resize", "nav", "send", "enter-action", "escape-action",
+    "list", "toggle", "resize", "nav", "enter-action", "escape-action",
     "context", "open", "view", "toggle-ws", "toggle-exclude", "toggle-exclude-tests",
     "toggle-sbs", "toggle-target", "enter-filter", "load-action", "preview", "header",
 ];
@@ -862,45 +862,50 @@ fn cmd_resize(args: &[String]) -> i32 {
     0
 }
 
-fn cmd_send() -> i32 {
-    let file = read_file(&env_var("DIFFVIEW_SEND_FILE", ""), "");
-    let query = read_file(&env_var("DIFFVIEW_QUERY_FILE", ""), "");
-    let mut tmux_env: HashMap<String, String> = env::vars().collect();
-    tmux_env.remove("TMUX");
-    let caller = match env::var_os("POPUP_CALLER_PANE") {
-        Some(pane) => pane.to_string_lossy().into_owned(),
-        None => Command::new("tmux")
-            .args(["show-environment", "-g", "DIFFVIEW_CALLER"])
-            .env_clear()
-            .envs(&tmux_env)
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim()
-                .strip_prefix("DIFFVIEW_CALLER=").map(str::to_owned))
-            .unwrap_or_default(),
-    };
-    if !query.is_empty() && !caller.is_empty() {
-        let mut msg = if !file.is_empty() {
-            format!("In {}: {}", file, query)
-        } else {
-            query.clone()
-        };
-        // tmux parses an unescaped trailing semicolon as a command separator.
-        if msg.ends_with(';') {
-            msg.insert(msg.len() - 1, '\\');
+// The preview leaves a narrow column for the header.
+const SEND_ERROR: &str = "send: caller pane\nunreachable from here";
+
+fn send_comment(file: &str, query: &str) -> bool {
+    let socket = env::var_os("POPUP_CALLER_SOCKET");
+    let tmux = || {
+        let mut command = Command::new("tmux");
+        command.env_remove("TMUX").stdout(Stdio::null()).stderr(Stdio::null());
+        if let Some(socket) = &socket {
+            command.arg("-S").arg(socket);
         }
-        let _ = Command::new("tmux")
-            .args(["send-keys", "-t", &caller, "-l", "--", &msg])
-            .env_clear()
-            .envs(&tmux_env)
-            .status();
-        let _ = Command::new("tmux")
-            .args(["send-keys", "-t", &caller, "Enter"])
-            .env_clear()
-            .envs(&tmux_env)
-            .status();
+        command
+    };
+    let caller = if socket.is_some() {
+        env::var("POPUP_CALLER_SOCKET_PANE").unwrap_or_default()
+    } else {
+        match env::var_os("POPUP_CALLER_PANE") {
+            Some(pane) => pane.to_string_lossy().into_owned(),
+            None => tmux()
+                .args(["show-environment", "-g", "DIFFVIEW_CALLER"])
+                .stdout(Stdio::piped())
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim()
+                    .strip_prefix("DIFFVIEW_CALLER=").map(str::to_owned))
+                .unwrap_or_default(),
+        }
+    };
+    if caller.is_empty() {
+        return false;
     }
-    0
+    let mut msg = if file.is_empty() {
+        query.to_owned()
+    } else {
+        format!("In {file}: {query}")
+    };
+    // tmux parses an unescaped trailing semicolon as a command separator.
+    if msg.ends_with(';') {
+        msg.insert(msg.len() - 1, '\\');
+    }
+    tmux().args(["send-keys", "-t", &caller, "-l", "--", &msg])
+        .status().is_ok_and(|status| status.success())
+        && tmux().args(["send-keys", "-t", &caller, "Enter"])
+            .status().is_ok_and(|status| status.success())
 }
 
 fn cmd_context(args: &[String]) -> i32 {
@@ -1178,8 +1183,12 @@ fn cmd_enter_action(args: &[String]) -> i32 {
 
     if prompt.starts_with("send") {
         if !query.is_empty() {
-            write_file(&env_var("DIFFVIEW_QUERY_FILE", ""), &query);
-            print!("execute-silent({me} send)+");
+            let file = read_file(&env_var("DIFFVIEW_SEND_FILE", ""), "");
+            if send_comment(&file, &query) {
+                print!("change-header({})+", header());
+            } else {
+                print!("change-header({SEND_ERROR})+");
+            }
         }
         leave_send_prompt(&typing);
         return 0;
@@ -1247,7 +1256,6 @@ fn dispatch(a: &Args) -> Option<i32> {
         "load-action" => cmd_load_action(&a.subcmd_args),
         "resize" => cmd_resize(&a.subcmd_args),
         "nav" => cmd_nav(&a.subcmd_args),
-        "send" => cmd_send(),
         "context" => cmd_context(&a.subcmd_args),
         "open" => cmd_open(&a.subcmd_args), // never returns
         "view" => cmd_view(&a.subcmd_args),
@@ -1303,7 +1311,6 @@ fn setup_state_files(a: &Args) -> StateFiles {
     let entries: &[(&str, String)] = &[
         ("DIFFVIEW_SIZE_FILE", "80".to_string()),
         ("DIFFVIEW_SEND_FILE", String::new()),
-        ("DIFFVIEW_QUERY_FILE", String::new()),
         ("DIFFVIEW_FILTER_FILE", String::new()),
         ("DIFFVIEW_TARGET_FILTER_FILE", String::new()),
         ("DIFFVIEW_CONTEXT_FILE", DEFAULT_CONTEXT.to_string()),

@@ -203,6 +203,8 @@ pub fn command(
     let mut cmd = Command::new(BIN);
     cmd.args(args).current_dir(&repo.path);
     cmd.env_remove("POPUP_CALLER_PANE");
+    cmd.env_remove("POPUP_CALLER_SOCKET");
+    cmd.env_remove("POPUP_CALLER_SOCKET_PANE");
 
     // Strip any DIFFVIEW_* from inherited env.
     for (k, _) in std::env::vars() {

@@ -138,22 +138,34 @@ fn cmd_nav_moves_selection_vertically_except_in_send() {
     assert_eq!(nav("down", "send> "), "");
 }
 
-// --- cmd_send ---
+// --- send ---
 
-#[test]
-fn cmd_send_no_query_returns_zero() {
-    let repo = Repo::new();
-    let stubs = Stubs::new();
-    let mut state = State::new();
-    state.file("DIFFVIEW_SEND_FILE", "");
-    state.file("DIFFVIEW_QUERY_FILE", "");
-    stubs.record("tmux", "");
-    let r = run(&repo, &state, &stubs, &["send"]);
-    assert_eq!(r.code, 0);
+const UNREACHABLE: &str = "change-header(send: caller pane\nunreachable from here)";
+
+fn send_args(query: &str) -> [&str; 4] {
+    ["enter-action", "send> ", query, "selected.py"]
+}
+
+fn stub_tmux(stubs: &Stubs, body: &str) {
+    let log = stubs.logdir.join("tmux.log");
+    stubs.add("tmux", &format!("printf '%s\\t' \"$@\" >> {0:?}\nprintf '\\n' >> {0:?}\n{body}", log));
 }
 
 #[test]
-fn cmd_send_delivers_queries_to_the_pane_verbatim() {
+fn send_text_failure() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    state.setenv("POPUP_CALLER_PANE", "%42");
+    stub_tmux(&stubs, "exit 1");
+
+    let r = run(&repo, &state, &stubs, &send_args("explain this"));
+    assert!(r.stdout.starts_with(UNREACHABLE), "{}", r.stdout);
+    assert_eq!(stubs.calls("tmux"), [vec!["send-keys", "-t", "%42", "-l", "--", "explain this"]]);
+}
+
+#[test]
+fn send_delivers_queries_to_the_pane_verbatim() {
     let cases = [
         ("", "- why this", "- why this"),
         ("", "--help", "--help"),
@@ -185,15 +197,24 @@ done > "$1""#)
         .output()
         .unwrap();
     assert!(pane.status.success(), "{}", String::from_utf8_lossy(&pane.stderr));
-    state.setenv("POPUP_CALLER_PANE", std::str::from_utf8(&pane.stdout).unwrap().trim());
-    state.setenv("DIFFVIEW_TEST_TMUX_SOCKET", socket.to_str().unwrap());
-    stubs.add("tmux", r#"PATH=${PATH#*:} exec tmux -S "$DIFFVIEW_TEST_TMUX_SOCKET" "$@""#);
+    let pane = std::str::from_utf8(&pane.stdout).unwrap().trim();
+    let socket = socket.to_str().unwrap();
+    state.setenv("POPUP_CALLER_SOCKET_PANE", pane);
+    state.setenv("POPUP_CALLER_SOCKET", socket);
+    state.setenv("POPUP_CALLER_PANE", "%42");
+    stub_tmux(&stubs, r#"[[ -z "${TMUX+x}" && $1 == -S ]] || exit 99
+PATH=${PATH#*:} exec tmux "$@""#);
 
     for (file, query, _) in cases {
         state.file("DIFFVIEW_SEND_FILE", file);
-        state.file("DIFFVIEW_QUERY_FILE", query);
-        let r = run(&repo, &state, &stubs, &["send"]);
-        assert_eq!(r.code, 0, "{query}: {}", r.stderr);
+        let r = run_with(&repo, &state, &stubs, &send_args(query), &[("TMUX", "/tmp/other,123,0")]);
+        assert!(!r.stdout.contains(UNREACHABLE), "{query}: {}", r.stdout);
+    }
+    let calls = stubs.calls("tmux");
+    assert_eq!(calls.len(), 2 * cases.len());
+    for pair in calls.chunks_exact(2) {
+        assert_eq!(pair[0][..7], ["-S", socket, "send-keys", "-t", pane, "-l", "--"]);
+        assert_eq!(pair[1], ["-S", socket, "send-keys", "-t", pane, "Enter"]);
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -209,20 +230,42 @@ done > "$1""#)
 }
 
 #[test]
-fn cmd_send_with_query_calls_tmux() {
+fn send_socket_failure_never_uses_another_caller() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    state.setenv("POPUP_CALLER_SOCKET", "/tmp/popup");
+    state.setenv("POPUP_CALLER_PANE", "%42");
+    stub_tmux(&stubs, r#"if [[ "$1" == show-environment ]]; then echo "DIFFVIEW_CALLER=%43"; fi
+[[ "$*" != *" Enter" ]]"#);
+
+    let r = run(&repo, &state, &stubs, &send_args("explain this"));
+    assert!(r.stdout.starts_with(UNREACHABLE), "an absent socket pane must fail");
+    assert!(stubs.calls("tmux").is_empty());
+
+    state.setenv("POPUP_CALLER_SOCKET_PANE", "%44");
+    let r = run(&repo, &state, &stubs, &send_args("explain this"));
+    assert!(r.stdout.starts_with(UNREACHABLE), "{}", r.stdout);
+    assert_eq!(stubs.calls("tmux"), [
+        vec!["-S", "/tmp/popup", "send-keys", "-t", "%44", "-l", "--", "explain this"],
+        vec!["-S", "/tmp/popup", "send-keys", "-t", "%44", "Enter"],
+    ]);
+}
+
+#[test]
+fn send_with_query_calls_tmux() {
     let repo = Repo::new();
     let stubs = Stubs::new();
     let mut state = State::new();
     state.file("DIFFVIEW_SEND_FILE", "src/foo.py");
-    state.file("DIFFVIEW_QUERY_FILE", "explain this");
     stubs.record(
         "tmux",
         r#"case "$1" in
     show-environment) echo "DIFFVIEW_CALLER=%42" ;;
 esac"#,
     );
-    let r = run(&repo, &state, &stubs, &["send"]);
-    assert_eq!(r.code, 0);
+    let r = run(&repo, &state, &stubs, &send_args("explain this"));
+    assert!(!r.stdout.contains(UNREACHABLE), "{}", r.stdout);
     let calls = stubs.calls("tmux");
     assert_eq!(
         calls[1],
@@ -236,13 +279,12 @@ fn send_uses_the_caller_captured_by_the_popup() {
     let repo = Repo::new();
     let stubs = Stubs::new();
     let mut state = State::new();
-    state.file("DIFFVIEW_QUERY_FILE", "explain this");
     state.setenv("POPUP_CALLER_PANE", "%42");
     stubs.record("tmux", r#"
 if [[ "$1" == show-environment ]]; then echo "DIFFVIEW_CALLER=%43"; fi
 "#);
-    let r = run(&repo, &state, &stubs, &["send"]);
-    assert_eq!(r.code, 0);
+    let r = run(&repo, &state, &stubs, &send_args("explain this"));
+    assert!(!r.stdout.contains(UNREACHABLE), "{}", r.stdout);
     assert_eq!(stubs.calls("tmux"), [
         vec!["send-keys", "-t", "%42", "-l", "--", "explain this"],
         vec!["send-keys", "-t", "%42", "Enter"],
@@ -250,12 +292,11 @@ if [[ "$1" == show-environment ]]; then echo "DIFFVIEW_CALLER=%43"; fi
 }
 
 #[test]
-fn cmd_send_strips_tmux_from_env() {
+fn send_strips_tmux_from_env() {
     let repo = Repo::new();
     let stubs = Stubs::new();
     let mut state = State::new();
     state.file("DIFFVIEW_SEND_FILE", "");
-    state.file("DIFFVIEW_QUERY_FILE", "hi");
     stubs.add(
         "tmux",
         r#"if [[ -n "$TMUX" ]]; then
@@ -268,11 +309,10 @@ esac
 exit 0"#,
     );
     let r = run_with(
-        &repo, &state, &stubs, &["send"],
+        &repo, &state, &stubs, &send_args("hi"),
         &[("TMUX", "/tmp/popup,123,0")],
     );
-    assert_eq!(r.code, 0);
-    assert!(!r.stderr.contains("TMUX leaked"));
+    assert!(!r.stdout.contains(UNREACHABLE), "TMUX leaked");
 }
 
 // --- cmd_open ---
@@ -722,19 +762,41 @@ fn cmd_enter_action_send_prompt_with_query_triggers_send() {
     let stubs = Stubs::new();
     let mut state = State::new();
     state.file("DIFFVIEW_MODE_FILE", "files");
-    let query_file = state.file("DIFFVIEW_QUERY_FILE", "");
     state.file("DIFFVIEW_FILTER_FILE", "saved");
-    state.file("DIFFVIEW_SEND_FILE", "");
+    state.file("DIFFVIEW_SEND_FILE", "original.py");
+    state.setenv("POPUP_CALLER_PANE", "%42");
     stubs.record("tmux", "");
 
     let r = run(
         &repo, &state, &stubs,
         &["enter-action", "send> ", "--help", "src/foo.py"],
     );
-    assert_eq!(fs::read_to_string(&query_file).unwrap(), "--help");
-    assert!(r.stdout.starts_with("execute-silent("));
-    assert!(r.stdout.contains(" send)+"));
+    assert_eq!(stubs.calls("tmux"), [
+        vec!["send-keys", "-t", "%42", "-l", "--", "In original.py: --help"],
+        vec!["send-keys", "-t", "%42", "Enter"],
+    ]);
+    assert!(r.stdout.starts_with("change-header("));
+    assert!(!r.stdout.contains("unreachable from here"));
     assert!(r.stdout.contains("transform-query(cat \"$DIFFVIEW_FILTER_FILE\")"));
+}
+
+#[test]
+fn cmd_enter_action_shows_send_failure_in_header() {
+    let repo = Repo::new();
+    let stubs = Stubs::new();
+    let mut state = State::new();
+    header_state_default(&mut state, &repo);
+    state.setenv("POPUP_CALLER_SOCKET", "/tmp/popup");
+    state.setenv("POPUP_CALLER_SOCKET_PANE", "%44");
+    state.setenv("POPUP_CALLER_PANE", "%42");
+    stub_tmux(&stubs, "exit 1");
+
+    let r = run(&repo, &state, &stubs, &["enter-action", "send> ", "hi", "src/foo.py"]);
+    assert_eq!(r.code, 0);
+    assert!(r.stdout.contains(UNREACHABLE));
+    assert_eq!(stubs.calls("tmux"), [
+        vec!["-S", "/tmp/popup", "send-keys", "-t", "%44", "-l", "--", "hi"],
+    ]);
 }
 
 #[test]
@@ -743,14 +805,16 @@ fn cmd_enter_action_send_prompt_without_query_just_restores() {
     let stubs = Stubs::new();
     let mut state = State::new();
     state.file("DIFFVIEW_MODE_FILE", "files");
-    state.file("DIFFVIEW_QUERY_FILE", "");
+    state.setenv("POPUP_CALLER_PANE", "%42");
+    stubs.record("tmux", "");
     state.file("DIFFVIEW_FILTER_FILE", "saved");
 
     let r = run(
         &repo, &state, &stubs,
         &["enter-action", "send> ", "", "src/foo.py"],
     );
-    assert!(!r.stdout.contains("execute-silent"));
+    assert!(stubs.calls("tmux").is_empty());
+    assert!(!r.stdout.contains("change-header("));
     assert!(r.stdout.contains("change-prompt(diffview> )"));
     assert!(r.stdout.contains("transform-query(cat \"$DIFFVIEW_FILTER_FILE\")"));
 }
@@ -1568,10 +1632,9 @@ fn launch_binds_navigation_keys() {
 
 // --- state files ---
 
-const STATE_VARS: [&str; 13] = [
+const STATE_VARS: [&str; 12] = [
     "DIFFVIEW_SIZE_FILE",
     "DIFFVIEW_SEND_FILE",
-    "DIFFVIEW_QUERY_FILE",
     "DIFFVIEW_FILTER_FILE",
     "DIFFVIEW_TARGET_FILTER_FILE",
     "DIFFVIEW_CONTEXT_FILE",
@@ -1639,8 +1702,8 @@ done"#,
     );
 
     for (args, expected) in [
-        ([].as_slice(), ["80", "", "", "", "", "4", "", "false", "false", "HEAD", "false", "files", "10"]),
-        (&["w", "x", "c", "s", "t"], ["80", "", "", "", "", "4", "-w", "true", "true", "HEAD", "true", "target", "10"]),
+        ([].as_slice(), ["80", "", "", "", "4", "", "false", "false", "HEAD", "false", "files", "10"]),
+        (&["w", "x", "c", "s", "t"], ["80", "", "", "", "4", "-w", "true", "true", "HEAD", "true", "target", "10"]),
     ] {
         let r = run_with(&repo, &state, &stubs, args, &[("TMPDIR", state.dir.to_str().unwrap())]);
         let rows: Vec<Vec<&str>> = r.stdout.lines().map(|l| l.split('\t').collect()).collect();
