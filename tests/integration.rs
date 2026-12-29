@@ -39,6 +39,24 @@ fn list_env(state: &mut State, repo: &Repo, target: &str, exclude: &str, ws: &st
     state.setenv("DIFFVIEW_TARGET", target);
 }
 
+#[test]
+fn cli_help_prints_usage() {
+    let repo = Repo::new();
+    let state = State::new();
+    let stubs = Stubs::new();
+    stubs.add("fzf", "exit 99");
+
+    for args in [["--help"].as_slice(), &["w", "--help"]] {
+        let r = run(&repo, &state, &stubs, args);
+        assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+        assert!(
+            r.stdout.lines().any(|line| line.starts_with("Usage: diffview ")),
+            "{args:?}: {}",
+            r.stdout
+        );
+    }
+}
+
 // --- cmd_context ---
 
 #[test]
@@ -574,9 +592,9 @@ fn cmd_toggle_target_switches_to_target_mode() {
     let mode = state.file("DIFFVIEW_MODE_FILE", "files");
     let filt = state.file("DIFFVIEW_FILTER_FILE", "");
 
-    let r = run(&repo, &state, &stubs, &["toggle-target", "myquery"]);
+    let r = run(&repo, &state, &stubs, &["toggle-target", "--help"]);
     assert_eq!(fs::read_to_string(&mode).unwrap(), "target");
-    assert_eq!(fs::read_to_string(&filt).unwrap(), "myquery");
+    assert_eq!(fs::read_to_string(&filt).unwrap(), "--help");
     assert!(r.stdout.contains("change-prompt(target> )"));
     assert!(r.stdout.contains("disable-search"));
     assert!(r.stdout.contains("clear-query"));
@@ -643,11 +661,11 @@ fn cmd_enter_action_send_prompt_with_query_triggers_send() {
 
     let r = run(
         &repo, &state, &stubs,
-        &["enter-action", "send> ", "the question", "src/foo.py"],
+        &["enter-action", "send> ", "--help", "src/foo.py"],
     );
-    assert_eq!(fs::read_to_string(&query_file).unwrap(), "the question");
-    assert!(r.stdout.contains("execute-silent"));
-    assert!(r.stdout.contains("send"));
+    assert_eq!(fs::read_to_string(&query_file).unwrap(), "--help");
+    assert!(r.stdout.starts_with("execute-silent("));
+    assert!(r.stdout.contains(" send)+"));
     assert!(r.stdout.contains("transform-query(cat \"$DIFFVIEW_FILTER_FILE\")"));
 }
 
@@ -680,9 +698,9 @@ fn cmd_enter_action_default_enters_send_prompt() {
 
     let r = run(
         &repo, &state, &stubs,
-        &["enter-action", "diffview> ", "user-typed", "src/foo.py"],
+        &["enter-action", "diffview> ", "--help", "src/foo.py"],
     );
-    assert_eq!(fs::read_to_string(&filt).unwrap(), "user-typed");
+    assert_eq!(fs::read_to_string(&filt).unwrap(), "--help");
     assert_eq!(fs::read_to_string(&send).unwrap(), "src/foo.py");
     assert!(r.stdout.contains("change-prompt(send> )"));
     assert!(r.stdout.contains("clear-query"));

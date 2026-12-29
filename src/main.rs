@@ -99,6 +99,7 @@ fn hash_blob(path: &Path) -> Option<String> {
 
 #[derive(Default, Debug)]
 struct Args {
+    help: bool,
     ws: String,
     merge_base: bool,
     upstream: bool,
@@ -125,6 +126,7 @@ fn parse_args(argv: &[String]) -> Args {
             }
         }
         match arg.as_str() {
+            "--help" => a.help = true,
             "w" => a.ws = "-w".to_string(),
             "u" => {}
             "m" => a.merge_base = true,
@@ -1199,7 +1201,6 @@ fn cmd_escape_action(args: &[String]) -> i32 {
                 typing, VIEW_GHOST
             );
         } else {
-            // Not an argument: main answers any --help with its usage text.
             let query = env_var("FZF_QUERY", "");
             write_file(&env_var("DIFFVIEW_FILTER_FILE", ""), &query);
             println!(
@@ -1556,12 +1557,12 @@ fi
 
 fn main() {
     let argv: Vec<String> = env::args().skip(1).collect();
-    if argv.iter().any(|s| s == "--help") {
+    let mut a = parse_args(&argv);
+    if a.help {
         println!("fzf-driven git diff viewer.");
         println!("Usage: diffview [wsxcmpt|~N ...]  (w=ws, s=sbs, x=excl-gen, c=excl-tests, m=merge-base, p=upstream, t=target picker, ~N=HEAD~N)");
         std::process::exit(0);
     }
-    let mut a = parse_args(&argv);
     init_state(&mut a);
     if let Some(rc) = dispatch(&a) {
         std::process::exit(rc);
