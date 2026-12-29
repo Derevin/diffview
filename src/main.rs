@@ -880,11 +880,15 @@ fn cmd_send() -> i32 {
             .unwrap_or_default(),
     };
     if !query.is_empty() && !caller.is_empty() {
-        let msg = if !file.is_empty() {
+        let mut msg = if !file.is_empty() {
             format!("In {}: {}", file, query)
         } else {
             query.clone()
         };
+        // tmux parses an unescaped trailing semicolon as a command separator.
+        if msg.ends_with(';') {
+            msg.insert(msg.len() - 1, '\\');
+        }
         let _ = Command::new("tmux")
             .args(["send-keys", "-t", &caller, "-l", "--", &msg])
             .env_clear()

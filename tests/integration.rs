@@ -153,7 +153,17 @@ fn cmd_send_no_query_returns_zero() {
 }
 
 #[test]
-fn cmd_send_delivers_dash_leading_queries_to_the_pane() {
+fn cmd_send_delivers_queries_to_the_pane_verbatim() {
+    let cases = [
+        ("", "- why this", "- why this"),
+        ("", "--help", "--help"),
+        ("src/foo.py", "--help", "In src/foo.py: --help"),
+        ("", "fix foo();", "fix foo();"),
+        ("", ";", ";"),
+        ("", "a;;", "a;;"),
+        ("", r"a\;", r"a\;"),
+        ("src/foo.py", "fix foo();", "In src/foo.py: fix foo();"),
+    ];
     let repo = Repo::new();
     let stubs = Stubs::new();
     let mut state = State::new();
@@ -165,12 +175,13 @@ fn cmd_send_delivers_dash_leading_queries_to_the_pane() {
         .args(["-f", "/dev/null", "-S"])
         .arg(&socket)
         .args(["new-session", "-d", "-P", "-F", "#{pane_id}", "bash", "-c"])
-        .arg(r#"for i in 1 2 3; do
+        .arg(r#"for ((i = 0; i < $2; i++)); do
     IFS= read -r -t 10 line || exit 1
     printf '%s\n' "$line"
 done > "$1""#)
         .arg("bash")
         .arg(&received)
+        .arg(cases.len().to_string())
         .output()
         .unwrap();
     assert!(pane.status.success(), "{}", String::from_utf8_lossy(&pane.stderr));
@@ -178,7 +189,7 @@ done > "$1""#)
     state.setenv("DIFFVIEW_TEST_TMUX_SOCKET", socket.to_str().unwrap());
     stubs.add("tmux", r#"PATH=${PATH#*:} exec tmux -S "$DIFFVIEW_TEST_TMUX_SOCKET" "$@""#);
 
-    for (file, query) in [("", "- why this"), ("", "--help"), ("src/foo.py", "--help")] {
+    for (file, query, _) in cases {
         state.file("DIFFVIEW_SEND_FILE", file);
         state.file("DIFFVIEW_QUERY_FILE", query);
         let r = run(&repo, &state, &stubs, &["send"]);
@@ -188,12 +199,13 @@ done > "$1""#)
     let deadline = Instant::now() + Duration::from_secs(10);
     let submitted = loop {
         let submitted = fs::read_to_string(&received).unwrap();
-        if submitted.bytes().filter(|&b| b == b'\n').count() >= 3 || Instant::now() >= deadline {
+        if submitted.matches('\n').count() >= cases.len() || Instant::now() >= deadline {
             break submitted;
         }
         sleep(Duration::from_millis(10));
     };
-    assert_eq!(submitted, "- why this\n--help\nIn src/foo.py: --help\n");
+    let expected = cases.map(|(_, _, line)| line).join("\n") + "\n";
+    assert_eq!(submitted, expected);
 }
 
 #[test]
