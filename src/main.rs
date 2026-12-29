@@ -791,6 +791,7 @@ fn cmd_toggle_target(args: &[String]) -> i32 {
         return 0;
     }
     write_file(&env_var("DIFFVIEW_FILTER_FILE", ""), &query);
+    write_file(&env_var("DIFFVIEW_TARGET_FILTER_FILE", ""), "");
     write_file(&env_var("DIFFVIEW_MODE_FILE", ""), "target");
     println!(
         "reload-sync({0} list)+disable-search+rebind({1})\
@@ -813,12 +814,12 @@ fn cmd_enter_filter() -> i32 {
 }
 
 fn cmd_load_action(args: &[String]) -> i32 {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("diffview> " | "send> ")
-    ) {
-        println!(r#"transform-search(cat "$DIFFVIEW_FILTER_FILE")"#);
-    }
+    let filter_file = match args.first().map(String::as_str) {
+        Some("diffview> " | "send> ") => "DIFFVIEW_FILTER_FILE",
+        Some("target> ") => "DIFFVIEW_TARGET_FILTER_FILE",
+        _ => return 0,
+    };
+    println!(r#"transform-search(cat "${filter_file}")"#);
     0
 }
 
@@ -1195,19 +1196,15 @@ fn cmd_escape_action(args: &[String]) -> i32 {
     let typing = all_typing_keys();
 
     if prompt.starts_with("filter") {
-        if read_file(&env_var("DIFFVIEW_MODE_FILE", ""), "") == "target" {
-            println!(
-                "disable-search+rebind({})+change-prompt(target> )+change-ghost({})",
-                typing, VIEW_GHOST
-            );
-        } else {
-            let query = env_var("FZF_QUERY", "");
-            write_file(&env_var("DIFFVIEW_FILTER_FILE", ""), &query);
-            println!(
-                "disable-search+rebind({})+change-prompt(diffview> )+change-ghost({})",
-                typing, VIEW_GHOST
-            );
-        }
+        let (filter_file, picker_prompt) =
+            if read_file(&env_var("DIFFVIEW_MODE_FILE", ""), "") == "target" {
+                ("DIFFVIEW_TARGET_FILTER_FILE", "target> ")
+            } else {
+                ("DIFFVIEW_FILTER_FILE", "diffview> ")
+            };
+        let query = env_var("FZF_QUERY", "");
+        write_file(&env_var(filter_file, ""), &query);
+        println!("disable-search+rebind({typing})+change-prompt({picker_prompt})+change-ghost({VIEW_GHOST})");
         return 0;
     }
     if prompt.starts_with("target") {
@@ -1304,6 +1301,7 @@ fn setup_state_files(a: &Args) -> StateFiles {
         ("DIFFVIEW_SEND_FILE", String::new()),
         ("DIFFVIEW_QUERY_FILE", String::new()),
         ("DIFFVIEW_FILTER_FILE", String::new()),
+        ("DIFFVIEW_TARGET_FILTER_FILE", String::new()),
         ("DIFFVIEW_CONTEXT_FILE", DEFAULT_CONTEXT.to_string()),
         ("DIFFVIEW_WS_FILE", env_var("DIFFVIEW_WS", "")),
         ("DIFFVIEW_EXCLUDE_FILE", env_var("DIFFVIEW_EXCLUDE", "false")),

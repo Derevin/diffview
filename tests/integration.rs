@@ -591,10 +591,12 @@ fn cmd_toggle_target_switches_to_target_mode() {
     header_state_default(&mut state, &repo);
     let mode = state.file("DIFFVIEW_MODE_FILE", "files");
     let filt = state.file("DIFFVIEW_FILTER_FILE", "");
+    let target_filter = state.file("DIFFVIEW_TARGET_FILTER_FILE", "old-target-filter");
 
     let r = run(&repo, &state, &stubs, &["toggle-target", "--help"]);
     assert_eq!(fs::read_to_string(&mode).unwrap(), "target");
     assert_eq!(fs::read_to_string(&filt).unwrap(), "--help");
+    assert_eq!(fs::read_to_string(&target_filter).unwrap(), "");
     assert!(r.stdout.contains("change-prompt(target> )"));
     assert!(r.stdout.contains("disable-search"));
     assert!(r.stdout.contains("clear-query"));
@@ -727,8 +729,13 @@ fn cmd_escape_action_from_filter_in_target_mode() {
     let stubs = Stubs::new();
     let mut state = State::new();
     state.file("DIFFVIEW_MODE_FILE", "target");
+    let file_filter = state.file("DIFFVIEW_FILTER_FILE", "file-filter");
+    let target_filter = state.file("DIFFVIEW_TARGET_FILTER_FILE", "old-target-filter");
+    state.setenv("FZF_QUERY", "--help");
     let r = run(&repo, &state, &stubs, &["escape-action", "filter> "]);
     assert!(r.stdout.contains("change-prompt(target> )"));
+    assert_eq!(fs::read_to_string(&target_filter).unwrap(), "--help");
+    assert_eq!(fs::read_to_string(&file_filter).unwrap(), "file-filter");
 }
 
 #[test]
@@ -760,7 +767,7 @@ fn cmd_escape_action_from_send_restores() {
 }
 
 #[test]
-fn load_action_searches_for_the_file_filter() {
+fn load_action_searches_for_the_prompt_filter() {
     let repo = Repo::new();
     let stubs = Stubs::new();
     let state = State::new();
@@ -768,7 +775,7 @@ fn load_action_searches_for_the_file_filter() {
     for (prompt, action) in [
         ("diffview> ", search),
         ("send> ", search),
-        ("target> ", ""),
+        ("target> ", r#"transform-search(cat "$DIFFVIEW_TARGET_FILTER_FILE")"#),
         ("filter> ", ""),
     ] {
         let r = run(&repo, &state, &stubs, &["load-action", prompt]);
@@ -1373,11 +1380,12 @@ fn preview_respects_whitespace_flag() {
 
 // --- state files ---
 
-const STATE_VARS: [&str; 12] = [
+const STATE_VARS: [&str; 13] = [
     "DIFFVIEW_SIZE_FILE",
     "DIFFVIEW_SEND_FILE",
     "DIFFVIEW_QUERY_FILE",
     "DIFFVIEW_FILTER_FILE",
+    "DIFFVIEW_TARGET_FILTER_FILE",
     "DIFFVIEW_CONTEXT_FILE",
     "DIFFVIEW_WS_FILE",
     "DIFFVIEW_EXCLUDE_FILE",
@@ -1443,8 +1451,8 @@ done"#,
     );
 
     for (args, expected) in [
-        ([].as_slice(), ["80", "", "", "", "4", "", "false", "false", "HEAD", "false", "files", "10"]),
-        (&["w", "x", "c", "s", "t"], ["80", "", "", "", "4", "-w", "true", "true", "HEAD", "true", "target", "10"]),
+        ([].as_slice(), ["80", "", "", "", "", "4", "", "false", "false", "HEAD", "false", "files", "10"]),
+        (&["w", "x", "c", "s", "t"], ["80", "", "", "", "", "4", "-w", "true", "true", "HEAD", "true", "target", "10"]),
     ] {
         let r = run_with(&repo, &state, &stubs, args, &[("TMPDIR", state.dir.to_str().unwrap())]);
         let rows: Vec<Vec<&str>> = r.stdout.lines().map(|l| l.split('\t').collect()).collect();
